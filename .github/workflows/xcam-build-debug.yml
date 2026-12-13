@@ -1,4 +1,4 @@
-name: Build XCAM Debug
+name: Build XCAM 2.0
 
 on:
   push:
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build XCAM Debug APK
+    name: Build XCAM 2.0 APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -72,7 +72,7 @@ jobs:
         shell: bash
         run: chmod +x ./gradlew
 
-      - name: Build XCAM Debug APK
+      - name: Build XCAM 2.0 APK
         id: build
         shell: bash
         env:
@@ -94,18 +94,18 @@ jobs:
           fi
 
           mkdir -p dist
-          cp "$APK" dist/XCAM-Debug.apk
+          cp "$APK" dist/XCAM-2.0-Debug.apk
 
-          echo "APK size: $(stat -c '%s' dist/XCAM-Debug.apk) bytes"
-          sha256sum dist/XCAM-Debug.apk
+          echo "APK size: $(stat -c '%s' dist/XCAM-2.0-Debug.apk) bytes"
+          sha256sum dist/XCAM-2.0-Debug.apk
           echo "Finished UTC: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 
       - name: Upload XCAM Debug APK
         if: steps.build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: XCAM-Debug
-          path: dist/XCAM-Debug.apk
+          name: XCAM-2.0
+          path: dist/XCAM-2.0-Debug.apk
           if-no-files-found: error
           retention-days: 14
 

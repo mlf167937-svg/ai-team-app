@@ -1,34 +1,78 @@
-# XCAM (Android, Kotlin + CameraX)
+# XCAM 2.0 — Advanced Computational Photography Camera
 
-Port dari versi HTML. Native, ringan, tanpa Compose.
+Native Android application in Kotlin, preserving the original XCAM CameraX structure and classic camera workflow. Brand: **XCAM By @RexStudio**.
 
-## Cara build
-Butuh: JDK 17 dan Android SDK (platform 34). Cara termudah: buka folder ini di **Android Studio** (Hedgehog/Iguana atau lebih baru), tunggu sync, lalu Run.
+## Project and build
 
-Lewat terminal:
+- Android Gradle Plugin: 8.5.2
+- Gradle wrapper: 8.9
+- Kotlin Android: 2.0.20
+- Compile/target SDK: 34
+- Minimum SDK: 29
+- Java bytecode target: 17
+- CameraX: 1.3.4
 
-    ./gradlew assembleDebug      # APK: app/build/outputs/apk/debug/app-debug.apk
-    ./gradlew assembleRelease    # APK kecil (minify + shrink), ditandatangani kunci debug
+Build with JDK 17 and Android SDK platform 34 installed:
 
-Gradle 8.9 akan terunduh otomatis oleh wrapper. Jika `ANDROID_HOME` belum ada, buat `local.properties`:
+```bash
+./gradlew --no-daemon clean :app:assembleDebug
+```
 
-    sdk.dir=/path/ke/Android/Sdk
+The normal Gradle output is `app/build/outputs/apk/debug/app-debug.apk`. The GitHub Actions workflow named **Build XCAM 2.0** copies it to `dist/XCAM-2.0-Debug.apk` and publishes the artifact **XCAM-2.0**.
 
-## Fitur
-- Foto resolusi tertinggi sensor (maks. sisi 4096 px), rasio 4:3 / 16:9 / 1:1 (hasil = isi preview)
-- Video (Full HD), pinch-zoom, tap fokus, senter, grid, timer 3/10 dtk, kamera depan/belakang
-- Filter: Normal, Colorful, B&W, Vintage, Cool, Warm, Sinema + mode Malam & Hilangkan Silau
-- **Enhance** (default aktif): sedikit lebih cerah (+5%) dan tajam, kontras/warna hampir tidak berubah
-- Foto disimpan ke Pictures/XCAM, video ke Movies/XCAM
+## Implemented features
 
-## Renderer foto (ikon setelan di kanan atas)
-- **Otomatis**: OpenGL ES di GPU, otomatis pindah ke CPU jika gagal
-- **OpenGL ES (GPU)**: satu pass shader (penajaman + warna + kompresi highlight), tercepat
-- **CPU**: tanpa GPU, paling kompatibel
+### Camera
 
-Preview live memakai layer hardware (GPU) untuk filter warna.
+- CameraX photo and video capture, front/back camera, pinch zoom, tap-to-focus/metering, flash, exposure compensation, timer, aspect-ratio selector, grid, and highest available CameraX still resolution.
+- Camera2 interop requests continuous-picture autofocus, auto exposure, and auto white balance while leaving device capability decisions with the camera HAL.
+- Video quality falls back from FHD to HD/SD through CameraX `QualitySelector`.
 
-## Struktur
-- `MainActivity.kt` — UI, CameraX, foto/video
-- `Look.kt` — daftar filter & penggabung jadi satu matriks warna
-- `GlProcessor.kt` / `CpuProcessor.kt` / `ImageProcessor.kt` — pemroses gambar
+### Photo processing
+
+- Auto HD is enabled by default. It uses deterministic image processing (not an AI model): restrained tone/color adjustment, edge-aware noise reduction, unsharp detail, highlight compression, and optional tone mapping.
+- CPU processing uses rolling scanline buffers rather than allocating a full-frame pixel array.
+- OpenGL ES 2.0 offscreen shader processing is attempted when available. Auto mode falls back to CPU on EGL/shader/texture/allocation failure. It does not silently downscale to satisfy a GPU texture limit.
+- Decode attempts full resolution first; if memory allocation fails, the app retries using progressively larger sampling factors and reports the fallback scale in the capture message.
+- Original JPEG and processed output are saved separately when **Original Photo Comparison** is enabled.
+- JPEG output uses quality 96. Watermark `XCAM By @RexStudio` is drawn on the final output only, in the lower-left corner.
+- Available looks include Natural HDR, Cinematic, Film Look, Soft Glow, Clarity, Vibrance, Warm/Cool tones, Natural Portrait, and the original XCAM filters.
+
+### Renderer truthfulness
+
+- Manual modes: Auto Best Renderer, OpenGL ES, and CPU are executable in this build.
+- Android Vulkan feature flags and the live EGL GL vendor/renderer/version are reported in Settings. A Vulkan hardware feature does **not** mean this app has a Vulkan photo-processing backend; therefore Vulkan is not selectable as an active backend.
+- Zink is only reported when the underlying EGL renderer/vendor string explicitly contains `zink`. It is not exposed as a separate backend by this app.
+- OpenGL ES failure, including a GPU texture-size limit, routes the still image to CPU processing without pretending that GPU processing succeeded.
+
+### Live Photo
+
+- Optional Live Photo mode records a five-second CameraX video segment and captures the still photo after video finalization.
+- The paired photo and video use the same session ID in their filenames and are saved under `Pictures/XCAM/LivePhoto` and `Movies/XCAM/LivePhoto`.
+- A local JSON index records the pair. In-app Live Photo preview plays the motion clip and fades into the still image at the end; pause, resume, and replay controls are included. Photo-only and video-only viewing/sharing plus ZIP package export are available. Audio is optional and requires microphone permission.
+- Some camera devices do not support simultaneous CameraX `ImageCapture` + `VideoCapture`; the app detects a failed binding and falls back to normal photo mode for that session.
+- Video/still timestamps are associated by session ID. Hardware timestamp-perfect synchronization is not claimed.
+
+### UI and stability
+
+- Liquid Glass-style translucent panels can be switched off for a simple dark/classic layout.
+- Settings include Auto HD, effect strengths, renderer status, Live Photo, appearance, and watermark controls.
+- Photo decode, image processing, media indexing, and thumbnail loading run off the UI thread.
+- GPU and bitmap resources are released on success and failure paths; Live Photo recording is stopped when the activity is destroyed.
+
+## Explicit limitations
+
+- This build does not include a Vulkan renderer or a Zink-specific rendering backend. The Android Vulkan hardware feature and EGL driver strings are informational only.
+- Ultra HDR/JPEG_R gain-map output is not generated by the current bitmap processing pipeline. The HDR Enhancement control performs conventional SDR tone mapping on JPEG pixels; it is not HDR sensor capture.
+- Natural Portrait is a restrained color preset, not face segmentation or skin retouching.
+- The current Live Photo pair is represented by two MediaStore media files plus an app-local pair index; it is not a new Android system-level single-file media format.
+- CameraX selects the highest available resolution for the chosen aspect ratio. A sensor megapixel count or 4K/RAW/HDR capture mode is never fabricated.
+
+## Main source files
+
+- `MainActivity.kt` — CameraX lifecycle, capture, settings, watermark, Live Photo and gallery actions.
+- `Look.kt` — render choices, looks and photo-processing parameters.
+- `GlProcessor.kt` — offscreen OpenGL ES shader and EGL capability probe.
+- `CpuProcessor.kt` — memory-conscious CPU enhancement fallback.
+- `ImageProcessor.kt` — renderer selection and fallback routing.
+- `RendererCapabilities.kt` — public Android Vulkan feature and live EGL capability reporting.

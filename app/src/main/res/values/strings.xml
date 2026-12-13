@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">XCAM</string>
+    <string name="app_description">XCAM 2.0 by RexStudio</string>
 </resources>

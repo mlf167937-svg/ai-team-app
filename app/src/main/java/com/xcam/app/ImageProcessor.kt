@@ -2,26 +2,36 @@ package com.xcam.app
 
 import android.graphics.Bitmap
 
-/** Memilih mesin pemroses sesuai pilihan pengguna, dengan cadangan CPU. */
+/** Resolusi sumber dipertahankan. GPU gagal/terbatas ukuran tekstur -> CPU, bukan resize diam-diam. */
 object ImageProcessor {
-
-    private const val CPU_MAX_SIDE = 3200
-
-    class Result(val bitmap: Bitmap, val engine: String)
+    class Result(
+        val bitmap: Bitmap,
+        val engine: String,
+        val fallbackReason: String? = null
+    )
 
     fun run(src: Bitmap, look: Look, renderer: Renderer): Result {
-        if (renderer != Renderer.CPU) {
-            val g = GlProcessor.process(src, look)
-            if (g != null) return Result(g, "OpenGL ES")
+        when (renderer) {
+            Renderer.CPU -> return Result(CpuProcessor.process(src, look), "CPU")
+            Renderer.VULKAN -> {
+                val out = CpuProcessor.process(src, look)
+                return Result(out, "CPU fallback", "Backend Vulkan foto belum tersedia di build ini")
+            }
+            Renderer.ZINK -> {
+                val out = CpuProcessor.process(src, look)
+                return Result(out, "CPU fallback", "Zink tidak dapat dipilih sebagai backend terpisah oleh aplikasi ini")
+            }
+            Renderer.AUTO, Renderer.OPENGL -> Unit
         }
-        val side = maxOf(src.width, src.height)
-        val s = if (side > CPU_MAX_SIDE) {
-            val k = CPU_MAX_SIDE.toFloat() / side
-            Bitmap.createScaledBitmap(src, (src.width * k).toInt(), (src.height * k).toInt(), true)
-        } else src
-        val out = CpuProcessor.process(s, look)
-        if (s !== src) s.recycle()
-        val label = if (renderer == Renderer.GL) "CPU (GPU gagal)" else "CPU"
-        return Result(out, label)
+
+        val gpu = GlProcessor.process(src, look)
+        if (gpu != null) return Result(gpu, "OpenGL ES 2.0")
+
+        val fallback = CpuProcessor.process(src, look)
+        val reason = when (renderer) {
+            Renderer.OPENGL -> "Inisialisasi GPU, shader, alokasi, atau batas tekstur gagal"
+            else -> "GPU tidak kompatibel/stabil untuk foto ini; dialihkan ke CPU"
+        }
+        return Result(fallback, "CPU fallback", reason)
     }
 }
