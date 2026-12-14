@@ -981,7 +981,7 @@ class MainActivity : AppCompatActivity() {
                 if (outcome?.first != null) {
                     image.setImageBitmap(outcome.first)
                     info.text = outcome.second
-                    dialog.setOnDismissListener { outcome.first.takeIf { !it.isRecycled }?.recycle() }
+                    dialog.setOnDismissListener { outcome.first?.takeIf { !it.isRecycled }?.recycle() }
                 } else info.text = outcome?.second ?: "Preview gagal: gambar sumber tidak tersedia."
             } else outcome?.first?.takeIf { !it.isRecycled }?.recycle()
         }
