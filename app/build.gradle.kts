@@ -5,6 +5,9 @@ plugins {
 
 android {
     namespace = "com.xcam.app"
+    // compileSdk 34 exposes Android 14 granular and selected-media permission APIs.
+    // minSdk 29 keeps the existing Android 10+ device support; targetSdk 34 uses
+    // scoped storage and avoids requesting MANAGE_EXTERNAL_STORAGE.
     compileSdk = 34
 
     defaultConfig {

@@ -20,6 +20,7 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -193,6 +194,12 @@ class MainActivity : AppCompatActivity() {
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (it[Manifest.permission.CAMERA] == true || hasCamera()) startCamera()
         else toast("Izin kamera diperlukan")
+    }
+
+    private val galleryPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        prefs.edit().putBoolean("gallery_permission_prompted", true).apply()
+        // Keep XCAM's own MediaStore items visible even when broader media access is declined.
+        showGalleryContent()
     }
 
     private val importShaderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -1709,35 +1716,262 @@ class MainActivity : AppCompatActivity() {
         items.sortedByDescending { it.timestamp }
     }
 
+    private fun galleryPermissionsToRequest(): Array<String> {
+        val requested = when {
+            Build.VERSION.SDK_INT >= 34 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO
+            )
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        return requested.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+    }
+
+    private fun galleryAccessStatus(): String {
+        return when {
+            Build.VERSION.SDK_INT >= 34 -> {
+                val images = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+                val videos = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+                val selected = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+                when {
+                    images && videos -> "Full photo & video access"
+                    selected -> "Selected media access · XCAM media remains available"
+                    else -> "No broad media access · XCAM media remains available"
+                }
+            }
+            Build.VERSION.SDK_INT >= 33 -> {
+                val images = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+                val videos = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+                when {
+                    images && videos -> "Full photo & video access"
+                    images -> "Photo access only"
+                    videos -> "Video access only"
+                    else -> "No broad media access · XCAM media remains available"
+                }
+            }
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED -> "Shared storage read access enabled"
+            else -> "No broad storage access · XCAM media remains available"
+        }
+    }
+
     private fun showGallery() {
+        val missing = galleryPermissionsToRequest()
+        val alreadyAsked = prefs.getBoolean("gallery_permission_prompted", false)
+        if (missing.isNotEmpty() && !alreadyAsked) {
+            // Request the Android-version-appropriate permissions once. The XCAM gallery
+            // remains usable for media created by XCAM even if the user declines.
+            prefs.edit().putBoolean("gallery_permission_prompted", true).apply()
+            galleryPermissionLauncher.launch(missing)
+        } else {
+            showGalleryContent()
+        }
+    }
+
+    private fun showGalleryContent() {
         lifecycleScope.launch {
             val items = queryGalleryItems()
-            val scroll = ScrollView(this@MainActivity)
-            val content = LinearLayout(this@MainActivity).apply {
+            val root = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(10), dp(8), dp(10), dp(12))
+                setBackgroundColor(0xFF0B0D11.toInt())
+                setPadding(dp(18), dp(12), dp(18), dp(8))
             }
-            val tabs = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            val allButton = Button(this@MainActivity).apply { text = "All"; isAllCaps = false }
-            val photoButton = Button(this@MainActivity).apply { text = "Photos"; isAllCaps = false }
-            val videoButton = Button(this@MainActivity).apply { text = "Videos"; isAllCaps = false }
-            listOf(allButton, photoButton, videoButton).forEach { tabs.addView(it, LinearLayout.LayoutParams(0, dp(44), 1f)) }
-            content.addView(tabs)
-            val status = TextView(this@MainActivity).apply {
-                text = if (items.isEmpty()) "Belum ada foto atau video XCAM. Ambil foto untuk mulai mengisi galeri." else "${items.size} item · newest first · Live Photo pairs grouped"
-                textSize = 12f; setTextColor(0xFFB9C2CF.toInt()); setPadding(dp(4), dp(6), dp(4), dp(8))
-            }
-            content.addView(status)
-            val grid = GridLayout(this@MainActivity).apply { columnCount = 3; alignmentMode = GridLayout.ALIGN_MARGINS }
-            content.addView(grid, matchWidthWrap())
-            val moreButton = Button(this@MainActivity).apply { text = "Load more"; isAllCaps = false; visibility = View.GONE }
-            content.addView(moreButton, matchWidthWrap())
-            scroll.addView(content)
-            val dialog = AlertDialog.Builder(this@MainActivity).setTitle("XCAM Gallery")
-                .setView(scroll).setPositiveButton("Close", null).create()
 
+            // Restrained, iOS-inspired library header: large title, quiet metadata, one clear action.
+            val header = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(dp(2), dp(8), dp(2), dp(18))
+            }
+            val heading = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            val eyebrow = TextView(this@MainActivity).apply {
+                text = "XCAM · YOUR MOMENTS"
+                textSize = 10f
+                letterSpacing = .13f
+                setTextColor(0xFF7E8A98.toInt())
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val title = TextView(this@MainActivity).apply {
+                text = "Library"
+                textSize = 30f
+                setTextColor(0xFFF5F7FA.toInt())
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                includeFontPadding = false
+            }
+            heading.addView(eyebrow)
+            heading.addView(title)
+            header.addView(heading, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val close = TextView(this@MainActivity).apply {
+                text = "Done"
+                textSize = 14f
+                setTextColor(0xFF69D6E2.toInt())
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                gravity = android.view.Gravity.CENTER
+                setPadding(dp(14), dp(10), dp(4), dp(10))
+            }
+            header.addView(close)
+            root.addView(header)
+
+            val metaRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(dp(2), 0, dp(2), dp(12))
+            }
+            val countText = TextView(this@MainActivity).apply {
+                textSize = 12f
+                setTextColor(0xFFAAB4C0.toInt())
+                setTypeface(Typeface.DEFAULT, Typeface.NORMAL)
+            }
+            val accessText = TextView(this@MainActivity).apply {
+                text = galleryAccessStatus()
+                textSize = 10f
+                setTextColor(0xFF74808E.toInt())
+                gravity = android.view.Gravity.END
+                maxWidth = dp(150)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                isClickable = true
+                setOnClickListener {
+                    val settingsIntent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    runCatching { startActivity(settingsIntent) }
+                }
+            }
+            metaRow.addView(countText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            metaRow.addView(accessText)
+            root.addView(metaRow)
+
+            val tabs = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                background = panelDrawable(0xFF171B22.toInt(), 15, 0)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+            val allButton = TextView(this@MainActivity).apply { text = "All" }
+            val photoButton = TextView(this@MainActivity).apply { text = "Photos" }
+            val videoButton = TextView(this@MainActivity).apply { text = "Videos" }
+            listOf(allButton, photoButton, videoButton).forEach { tab ->
+                tab.textSize = 13f
+                tab.gravity = android.view.Gravity.CENTER
+                tab.setPadding(dp(8), dp(10), dp(8), dp(10))
+                tab.setTypeface(Typeface.DEFAULT, Typeface.NORMAL)
+                tabs.addView(tab, LinearLayout.LayoutParams(0, dp(38), 1f))
+            }
+            root.addView(tabs, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(16)
+            })
+
+            val scroll = ScrollView(this@MainActivity).apply {
+                isFillViewport = true
+                clipToPadding = false
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            }
+            val scrollContent = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(1), 0, dp(22))
+            }
+            val sectionRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(dp(2), 0, dp(2), dp(10))
+            }
+            val sectionTitle = TextView(this@MainActivity).apply {
+                text = "RECENTS"
+                textSize = 10f
+                letterSpacing = .14f
+                setTextColor(0xFF8793A1.toInt())
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val sortLabel = TextView(this@MainActivity).apply {
+                text = "Newest first"
+                textSize = 10f
+                setTextColor(0xFF687482.toInt())
+            }
+            sectionRow.addView(sectionTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            sectionRow.addView(sortLabel)
+            scrollContent.addView(sectionRow)
+
+            val grid = GridLayout(this@MainActivity).apply {
+                columnCount = 3
+                alignmentMode = GridLayout.ALIGN_MARGINS
+                useDefaultMargins = false
+            }
+            scrollContent.addView(grid, matchWidthWrap())
+
+            val emptyState = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = android.view.Gravity.CENTER
+                setPadding(dp(24), dp(54), dp(24), dp(54))
+                visibility = View.GONE
+            }
+            val emptyGlyph = TextView(this@MainActivity).apply {
+                text = "▧"
+                textSize = 42f
+                setTextColor(0xFF46515E.toInt())
+                gravity = android.view.Gravity.CENTER
+            }
+            val emptyTitle = TextView(this@MainActivity).apply {
+                text = "Nothing here yet"
+                textSize = 17f
+                setTextColor(0xFFE6EBF0.toInt())
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                gravity = android.view.Gravity.CENTER
+                setPadding(0, dp(10), 0, dp(5))
+            }
+            val emptyDescription = TextView(this@MainActivity).apply {
+                text = "Your XCAM photos and videos will appear here."
+                textSize = 12f
+                setTextColor(0xFF818D9A.toInt())
+                gravity = android.view.Gravity.CENTER
+            }
+            emptyState.addView(emptyGlyph)
+            emptyState.addView(emptyTitle)
+            emptyState.addView(emptyDescription)
+            scrollContent.addView(emptyState, matchWidthWrap())
+
+            val moreButton = TextView(this@MainActivity).apply {
+                text = "Load more"
+                textSize = 13f
+                setTextColor(0xFF8BDDE5.toInt())
+                gravity = android.view.Gravity.CENTER
+                background = panelDrawable(0xFF171F27.toInt(), 14, 0x333FC4D2)
+                setPadding(dp(16), dp(13), dp(16), dp(13))
+                visibility = View.GONE
+            }
+            scrollContent.addView(moreButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            })
+            scroll.addView(scrollContent)
+            root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+            val footer = TextView(this@MainActivity).apply {
+                text = "XCAM 2.1  ·  Photos stay organized in your XCAM library"
+                textSize = 10f
+                setTextColor(0xFF56616E.toInt())
+                gravity = android.view.Gravity.CENTER
+                setPadding(0, dp(10), 0, dp(8))
+            }
+            root.addView(footer)
+
+            val dialog = AlertDialog.Builder(this@MainActivity).setView(root).create()
             var activeMode = "all"
             var pageSize = 36
+
+            fun styleTab(mode: String) {
+                listOf(allButton to "all", photoButton to "photos", videoButton to "videos").forEach { (tab, tabMode) ->
+                    val active = tabMode == mode
+                    tab.background = if (active) panelDrawable(0xFF2A3540.toInt(), 11, 0x224ED1DC) else panelDrawable(Color.TRANSPARENT, 11, 0)
+                    tab.setTextColor(if (active) 0xFFF4F8FA.toInt() else 0xFF8793A0.toInt())
+                    tab.setTypeface(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
+                }
+            }
+
             fun renderGrid(mode: String, resetPage: Boolean = false) {
                 if (resetPage || mode != activeMode) pageSize = 36
                 activeMode = mode
@@ -1747,34 +1981,50 @@ class MainActivity : AppCompatActivity() {
                     "videos" -> item.video != null && item.photo == null
                     else -> true
                 } }
-                status.text = if (filtered.isEmpty()) "Tidak ada media pada tab ini." else "${filtered.size} item · sorted by capture date · Live Photo pairs grouped"
+                countText.text = "${filtered.size} ${if (filtered.size == 1) "item" else "items"}"
+                emptyState.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+                grid.visibility = if (filtered.isEmpty()) View.GONE else View.VISIBLE
+                emptyTitle.text = if (items.isEmpty()) "Nothing here yet" else "No ${if (mode == "photos") "photos" else "videos"}"
+                emptyDescription.text = if (items.isEmpty()) "Your XCAM photos and videos will appear here." else "Try another tab to see your XCAM media."
+
                 val columns = 3
-                val cellSize = ((resources.displayMetrics.widthPixels - dp(44)) / columns).coerceAtLeast(dp(84))
+                val horizontalSpace = resources.displayMetrics.widthPixels - dp(36)
+                val cellSize = ((horizontalSpace - dp(8) * columns) / columns).coerceAtLeast(dp(82))
                 filtered.take(pageSize).forEachIndexed { index, item ->
                     val cell = FrameLayout(this@MainActivity).apply {
-                        background = panelDrawable(0xFF171B23.toInt(), 12, 0x2244D9E8)
+                        background = panelDrawable(0xFF171D25.toInt(), 13, 0x1FFFFFFF)
                         clipToOutline = true
                         setOnClickListener { showGalleryItemActions(item) }
+                        contentDescription = item.title
                     }
-                    val image = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP; setBackgroundColor(0xFF20242D.toInt()) }
+                    val image = ImageView(this@MainActivity).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        setBackgroundColor(0xFF171D25.toInt())
+                    }
                     cell.addView(image, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
                     val label = TextView(this@MainActivity).apply {
                         text = when {
-                            item.isLive -> "LIVE PHOTO"
-                            item.video != null -> "VIDEO"
+                            item.isLive -> "LIVE"
+                            item.video != null -> "▶  VIDEO"
                             else -> "PHOTO"
                         }
-                        textSize = 9f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
-                        setPadding(dp(5), dp(3), dp(5), dp(3))
-                        background = panelDrawable(0xCC11151C.toInt(), 8, 0)
+                        textSize = 8.5f
+                        letterSpacing = .06f
+                        setTextColor(Color.WHITE)
+                        setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                        setPadding(dp(7), dp(4), dp(7), dp(4))
+                        background = panelDrawable(0xD910141B.toInt(), 8, 0x22FFFFFF)
                     }
                     val labelParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.BOTTOM or android.view.Gravity.START)
-                    labelParams.setMargins(dp(4), dp(4), dp(4), dp(4)); cell.addView(label, labelParams)
+                    labelParams.setMargins(dp(6), dp(6), dp(6), dp(6))
+                    cell.addView(label, labelParams)
                     val params = GridLayout.LayoutParams(GridLayout.spec(index / columns), GridLayout.spec(index % columns)).apply {
-                        width = cellSize; height = cellSize
+                        width = cellSize
+                        height = cellSize
                         setMargins(dp(3), dp(3), dp(3), dp(3))
                     }
                     grid.addView(cell, params)
+
                     val primary = item.photo ?: item.video
                     if (primary != null) lifecycleScope.launch {
                         val bitmap = withContext(Dispatchers.IO) {
@@ -1785,22 +2035,29 @@ class MainActivity : AppCompatActivity() {
                                 }
                             } catch (_: Exception) { null }
                         }
-                        if (bitmap != null) image.setImageBitmap(bitmap)
+                        if (bitmap != null && image.parent != null) image.setImageBitmap(bitmap)
                     }
                 }
                 moreButton.visibility = if (filtered.size > pageSize) View.VISIBLE else View.GONE
-                moreButton.text = "Load more · ${filtered.size - pageSize} remaining"
+                moreButton.text = "Load more  ·  ${filtered.size - pageSize} remaining"
+                styleTab(mode)
             }
+
             allButton.setOnClickListener { renderGrid("all", true) }
             photoButton.setOnClickListener { renderGrid("photos", true) }
             videoButton.setOnClickListener { renderGrid("videos", true) }
             moreButton.setOnClickListener { pageSize += 36; renderGrid(activeMode) }
+            close.setOnClickListener { dialog.dismiss() }
             renderGrid("all", true)
             val refreshGallery = { renderGrid(activeMode, true) }
             galleryRefreshCallback = refreshGallery
             dialog.setOnDismissListener { if (galleryRefreshCallback === refreshGallery) galleryRefreshCallback = null }
             dialog.show()
-            dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.96f).toInt(), (resources.displayMetrics.heightPixels * 0.88f).toInt())
+            dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+            dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            dialog.window?.setDimAmount(0.0f)
+            dialog.window?.statusBarColor = 0xFF0B0D11.toInt()
+            dialog.window?.navigationBarColor = 0xFF0B0D11.toInt()
         }
     }
 
