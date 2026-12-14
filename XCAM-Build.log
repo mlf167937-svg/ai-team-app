@@ -1,0 +1,53 @@
+XCAM 2.1 — LOCAL BUILD / VERIFICATION LOG
+Generated: 2026-12-14 14:42:46 UTC
+Project: XCAM (com.xcam.app)
+Version: 2.1
+
+BUILD COMMAND
+  ./gradlew --no-daemon clean :app:assembleDebug :app:lint
+
+ENVIRONMENT
+  openjdk version "21.0.12.1" 2026-08-18
+  JAVA_HOME: (unset)
+  ANDROID_HOME: (unset)
+  ANDROID_SDK_ROOT: (unset)
+  Gradle wrapper target: 8.9
+  App build target: JDK 17 / Android SDK 34
+
+STATIC CHECKS
+  PASS — Parsed 14 Android XML resource/manifest files.
+  PASS — Parsed .github/workflows/xcam-build-debug.yml as YAML; build job and workflow_dispatch are present.
+  PASS — Manifest contains an optional OpenGL ES 2.0 baseline feature declaration.
+  PASS — Renderer enum exposes only OpenGL ES and CPU Renderer.
+  PASS — All eight requested XCAM built-in preset names are present in source.
+  PASS — Compared 15 launcher/icon resources against the original supplied ZIP; all were byte-identical.
+
+KOTLIN SOURCE PARSE ATTEMPT (NOT AN ANDROID BUILD)
+  kotlinc was invoked without Android SDK, AndroidX, CameraX, or generated ViewBinding classpaths.
+  Exit code: 1 (expected in this environment due unresolved platform/dependency symbols).
+  Kotlin parser diagnostics matching 'expecting', 'unexpected tokens', or 'syntax error': 0.
+  Unresolved reference diagnostics: 1495.
+  This check does NOT establish Kotlin/Android compilation success.
+
+GRADLE BUILD ATTEMPT
+  Exit code: 1.
+  The Gradle wrapper could not download its Gradle 8.9 distribution; no Gradle task started.
+  Error excerpt:
+Downloading https://services.gradle.org/distributions/gradle-8.9-bin.zip
+
+Exception in thread "main" java.net.UnknownHostException: services.gradle.org
+	at java.base/sun.nio.ch.NioSocketImpl.connect(NioSocketImpl.java:567)
+	at java.base/java.net.SocksSocketImpl.connect(SocksSocketImpl.java:327)
+	at java.base/java.net.Socket.connect(Socket.java:751)
+	at java.base/sun.security.ssl.SSLSocketImpl.connect(SSLSocketImpl.java:304)
+	at java.base/sun.net.NetworkClient.doConnect(NetworkClient.java:178)
+	at java.base/sun.net.www.http.HttpClient.openServer(HttpClient.java:539)
+
+RESULT
+  clean: NOT RUN (Gradle distribution unavailable)
+  :app:assembleDebug: NOT RUN — no APK was built
+  :app:lint: NOT RUN
+  Physical-device tests: NOT RUN (no Android device attached)
+  APK artifact XCAM-2.1-Debug.apk: NOT GENERATED
+
+The GitHub Actions workflow (.github/workflows/xcam-build-debug.yml) is configured to install JDK 17 and Android SDK 34, then run clean, assembleDebug, lint, and publish the real APK and build log. A successful remote workflow run has NOT been observed or claimed here.

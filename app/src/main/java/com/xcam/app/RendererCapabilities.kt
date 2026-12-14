@@ -1,43 +1,28 @@
 package com.xcam.app
 
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
 
-/** Hanya melaporkan kemampuan yang dapat diverifikasi melalui API publik atau EGL runtime. */
+/** GPU capabilities are only marked available after EGL context creation and shader compile/link. */
 class RendererCapabilities private constructor(
     val gl: GlProcessor.DeviceInfo?,
-    val vulkanHardwareLevel: Int?,
-    val vulkanHardwareVersion: Int?,
-    val zinkDetected: Boolean
+    val cpu: CpuRuntimeProfile
 ) {
-    val glAvailable: Boolean get() = gl != null
-    val vulkanReportedByAndroid: Boolean get() = vulkanHardwareLevel != null || vulkanHardwareVersion != null
+    val glAvailable: Boolean get() = gl?.shaderCompatible == true
 
     fun summary(): String = buildString {
-        append("GPU: ").append(gl?.renderer ?: "OpenGL ES tidak dapat diinisialisasi")
-        append("\nVendor: ").append(gl?.vendor ?: "Tidak diketahui")
-        append("\nAPI: ").append(gl?.version ?: "Tidak tersedia")
-        append("\nVulkan hardware feature: ").append(
-            when {
-                vulkanHardwareVersion != null -> "terdeteksi (versi feature $vulkanHardwareVersion)"
-                vulkanHardwareLevel != null -> "terdeteksi (level feature $vulkanHardwareLevel)"
-                else -> "tidak dilaporkan Android"
-            }
-        )
-        append("\nZink: ").append(if (zinkDetected) "nama driver terdeteksi di EGL; bukan backend terpisah" else "tidak terdeteksi")
-        append("\nAndroid: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(')')
+        append("GPU vendor: ").append(gl?.vendor ?: "Unavailable")
+        append("\nGPU renderer: ").append(gl?.renderer ?: "OpenGL ES unavailable")
+        append("\nOpenGL ES version: ").append(gl?.version ?: "Not available")
+        append("\nGLSL version: ").append(gl?.glslVersion ?: "Not available")
+        append("\nMaximum texture size: ").append(gl?.maxTextureSize ?: 0)
+        append("\nFragment precision: ").append(gl?.fragmentPrecision ?: "Not available")
+        append("\nShader compatibility: ").append(if (glAvailable) "EGL context + shader draw/readback passed" else "Not compatible / probe failed")
+        append("\nGLES extensions: ").append(gl?.extensions?.ifBlank { "None reported" } ?: "Not available")
+        append("\nCPU profile:\n").append(cpu.summary())
     }
 
     companion object {
-        fun detect(context: Context): RendererCapabilities {
-            val glInfo = GlProcessor.queryDeviceInfo()
-            val features = context.packageManager.systemAvailableFeatures
-            val vkLevel = features.firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL }?.version
-            val vkVersion = features.firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION }?.version
-            val driverText = "${glInfo?.renderer.orEmpty()} ${glInfo?.vendor.orEmpty()}"
-            val zink = driverText.contains("zink", ignoreCase = true)
-            return RendererCapabilities(glInfo, vkLevel, vkVersion, zink)
-        }
+        fun detect(context: Context): RendererCapabilities =
+            RendererCapabilities(GlProcessor.queryDeviceInfo(), CpuRuntimeProfile.detect(context))
     }
 }

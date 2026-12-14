@@ -2,14 +2,10 @@ package com.xcam.app
 
 import android.graphics.ColorMatrix
 
-/** Backend foto yang benar-benar dijalankan aplikasi. Vulkan/Zink ditampilkan terpisah
- * sebagai kemampuan perangkat, tetapi tidak dipilih tanpa backend pemrosesan yang nyata. */
+/** Only the two implemented photo-processing backends are exposed to users. */
 enum class Renderer(val label: String) {
-    AUTO("Auto Best Renderer"),
-    VULKAN("Vulkan Renderer"),
-    OPENGL("OpenGL ES Renderer"),
-    ZINK("Zink Renderer"),
-    CPU("CPU Fallback")
+    OPENGL("OpenGL ES — Automatic GPU Compatibility"),
+    CPU("CPU Renderer — Automatic CPU Optimization")
 }
 
 /** Parameter preset warna. Glow diproses oleh jalur shader/CPU, bukan sekadar label UI. */

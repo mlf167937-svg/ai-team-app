@@ -23,13 +23,17 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Size
+import android.util.LruCache
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.GridLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -75,6 +79,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -101,9 +106,32 @@ class MainActivity : AppCompatActivity() {
         val liveTransition: Boolean
     )
 
+    private data class GalleryMedia(
+        val uri: Uri,
+        val displayName: String,
+        val mime: String,
+        val isVideo: Boolean,
+        val dateAdded: Long,
+        val sizeBytes: Long,
+        val width: Int,
+        val height: Int,
+        val durationMs: Long = 0L,
+        val liveId: String? = null
+    )
+
+    private data class GalleryItem(val photo: GalleryMedia?, val video: GalleryMedia?) {
+        val isLive: Boolean get() = photo != null && video != null && photo.liveId != null && photo.liveId == video.liveId
+        val timestamp: Long get() = maxOf(photo?.dateAdded ?: 0L, video?.dateAdded ?: 0L)
+        val title: String get() = if (isLive) "Live Photo · ${photo?.liveId ?: video?.liveId}" else photo?.displayName ?: video?.displayName ?: "Media"
+    }
+
     private lateinit var b: ActivityMainBinding
     private lateinit var prefs: SharedPreferences
     private val main = Handler(Looper.getMainLooper())
+    private var galleryRefreshCallback: (() -> Unit)? = null
+    private val galleryThumbCache = object : LruCache<String, Bitmap>(8 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
 
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
@@ -123,7 +151,11 @@ class MainActivity : AppCompatActivity() {
     private var enhance = true
     private var night = false
     private var glare = false
-    private var renderer = Renderer.AUTO
+    private var renderer = Renderer.OPENGL
+    private var selectedShaderId = "xcam_ptgi_hrr"
+    private var shaderIntensity = 80
+    private var customShaderParameters = mutableMapOf<String, Float>()
+    private var pendingShaderExport: ShaderBundle? = null
 
     private var noiseReduction = 42
     private var detailEnhancement = 45
@@ -163,12 +195,53 @@ class MainActivity : AppCompatActivity() {
         else toast("Izin kamera diperlukan")
     }
 
+    private val importShaderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            lifecycleScope.launch {
+                val imported = runCatching {
+                    withContext(Dispatchers.IO) {
+                        val result = ShaderImporter.importShader(this@MainActivity, uri)
+                        val mirrored = XcamStorage.mirrorShader(this@MainActivity, result.bundle)
+                        result to mirrored
+                    }
+                }
+                imported.onSuccess { (result, mirrored) ->
+                    val storageNote = if (mirrored) "tersimpan di XCAM/shaders" else "tersimpan di penyimpanan privat aplikasi; pilih folder XCAM di Settings untuk menyalin ke penyimpanan bersama"
+                    toast("${result.bundle.manifest.name} berhasil diimpor · $storageNote · ${result.compileMessage}")
+                    openShaderCenter()
+                }.onFailure { error -> toast("Import shader ditolak: ${error.message ?: error.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    private val exportShaderLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val bundle = pendingShaderExport
+        pendingShaderExport = null
+        if (uri != null && bundle != null) lifecycleScope.launch {
+            val result = runCatching { withContext(Dispatchers.IO) { ShaderImporter.export(this@MainActivity, bundle, uri) } }
+            toast(if (result.isSuccess) "Paket shader diekspor" else "Export shader gagal: ${result.exceptionOrNull()?.message}")
+        }
+    }
+
+    private val storageTreeLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) lifecycleScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    XcamStorage.onTreeSelected(this@MainActivity, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                }
+            }
+            toast(if (result.isSuccess) "Folder XCAM siap: photos, videos, shaders, config" else "Folder XCAM tidak dapat diakses: ${result.exceptionOrNull()?.message}")
+            savePrefs()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
         prefs = getSharedPreferences("xcam", MODE_PRIVATE)
         loadPrefs()
+        savePrefs()
         buildChips()
         bindUi()
         applyLiquidGlass()
@@ -178,7 +251,12 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch(Dispatchers.Default) {
             val found = RendererCapabilities.detect(this@MainActivity)
-            withContext(Dispatchers.Main) { if (!isFinishing) capabilities = found }
+            withContext(Dispatchers.Main) {
+                if (!isFinishing) {
+                    capabilities = found
+                    savePrefs()
+                }
+            }
         }
 
         b.root.doOnLayout {
@@ -195,13 +273,17 @@ class MainActivity : AppCompatActivity() {
         enhance = prefs.getBoolean("enhance", true)
         gridOn = prefs.getBoolean("grid", false)
         ratioIdx = prefs.getInt("ratio", 0).coerceIn(0, ratios.lastIndex)
-        renderer = prefs.getString("renderer_name", null)?.let { name ->
-            Renderer.values().firstOrNull { it.name == name }
-        } ?: when (prefs.getInt("renderer", 0)) {
-            1 -> Renderer.OPENGL // migrasi pilihan versi 1.x
-            2 -> Renderer.CPU
-            else -> Renderer.AUTO
+        renderer = when (prefs.getString("renderer_name", null)) {
+            "CPU" -> Renderer.CPU
+            "OPENGL", "AUTO", "VULKAN", "ZINK" -> Renderer.OPENGL
+            else -> if (prefs.getInt("renderer", 0) == 4) Renderer.CPU else Renderer.OPENGL
         }
+        selectedShaderId = prefs.getString("selected_shader", "xcam_ptgi_hrr") ?: "xcam_ptgi_hrr"
+        shaderIntensity = prefs.getInt("shader_intensity", 80).coerceIn(0, 100)
+        customShaderParameters = runCatching {
+            val json = JSONObject(prefs.getString("shader_parameters", "{}") ?: "{}")
+            buildMap { json.keys().forEach { key -> put(key, json.optDouble(key, 0.5).toFloat()) } }.toMutableMap()
+        }.getOrDefault(mutableMapOf())
         noiseReduction = prefs.getInt("noise_reduction", 42).coerceIn(0, 100)
         detailEnhancement = prefs.getInt("detail_enhancement", 45).coerceIn(0, 100)
         sharpness = prefs.getInt("sharpness", 30).coerceIn(0, 100)
@@ -240,7 +322,41 @@ class MainActivity : AppCompatActivity() {
             .putBoolean("watermark", watermarkEnabled)
             .putInt("watermark_opacity", watermarkOpacity)
             .putInt("watermark_size", watermarkSize)
+            .putString("selected_shader", selectedShaderId)
+            .putInt("shader_intensity", shaderIntensity)
+            .putString("shader_parameters", JSONObject().apply { customShaderParameters.forEach { (key, value) -> put(key, value) } }.toString())
             .apply()
+        val config = JSONObject().apply {
+            put("selectedRenderer", renderer.name)
+            put("activeRendererStatus", when {
+                renderer == Renderer.CPU -> "CPU"
+                capabilities?.glAvailable == true -> capabilities?.gl?.version ?: "OpenGL ES"
+                else -> "CPU fallback if GPU probe/render fails"
+            })
+            put("detectedOpenGlVersion", capabilities?.gl?.version ?: JSONObject.NULL)
+            put("gpuVendor", capabilities?.gl?.vendor ?: JSONObject.NULL)
+            put("gpuRenderer", capabilities?.gl?.renderer ?: JSONObject.NULL)
+            put("maximumTextureSize", capabilities?.gl?.maxTextureSize ?: 0)
+            put("shaderCompatibility", capabilities?.glAvailable == true)
+            put("selectedShader", selectedShaderId)
+            put("shaderIntensity", shaderIntensity)
+            put("shaderParameters", JSONObject().apply { customShaderParameters.forEach { (key, value) -> put(key, value) } })
+            put("autoHd", enhance)
+            put("noiseReduction", noiseReduction)
+            put("detailEnhancement", detailEnhancement)
+            put("sharpness", sharpness)
+            put("hdrEnhancement", hdrEnhancement)
+            put("naturalColor", naturalColor)
+            put("watermarkEnabled", watermarkEnabled)
+            put("watermarkOpacity", watermarkOpacity)
+            put("watermarkSize", watermarkSize)
+            put("livePhotoEnabled", livePhotoEnabled)
+            put("livePhotoAudio", livePhotoAudio)
+            put("liquidGlass", liquidGlass)
+            put("animations", animations)
+            put("storageTreeUri", prefs.getString(XcamStorage.PREF_TREE_URI, null) ?: JSONObject.NULL)
+        }
+        lifecycleScope.launch(Dispatchers.IO) { XcamStorage.writeConfig(this@MainActivity, config) }
     }
 
     private fun hasCamera() =
@@ -281,15 +397,15 @@ class MainActivity : AppCompatActivity() {
         b.chipRow.addView(chipGlare)
         b.chipRow.addView(chipLivePhoto)
         FILTERS.forEachIndexed { index, preset ->
-            val filterChip = chip(preset.name) { filter = index; refreshLook(); savePrefs() }
+            val filterChip = chip(preset.name) { filter = index; selectedShaderId = ""; refreshLook(); savePrefs() }
             filterChips.add(filterChip)
             b.chipRow.addView(filterChip)
         }
         refreshLook()
     }
 
-    private fun curLook() = LookBuilder.build(
-        filter = filter,
+    private fun buildLook(filterIndex: Int) = LookBuilder.build(
+        filter = filterIndex,
         enhance = enhance,
         night = night,
         glare = glare,
@@ -298,6 +414,18 @@ class MainActivity : AppCompatActivity() {
         sharpness = sharpness / 100f,
         hdr = hdrEnhancement,
         naturalColor = naturalColor
+    )
+
+    private fun curLook() = buildLook(ShaderManager.findBuiltin(selectedShaderId)?.cpuFilterIndex ?: filter)
+
+    private fun captureLook(selectedRenderer: Renderer): Look {
+        val preset = ShaderManager.findBuiltin(selectedShaderId)
+        return if (preset != null) buildLook(0) else curLook()
+    }
+
+    private fun cpuPresetLook(filterIndex: Int): Look = LookBuilder.build(
+        filter = filterIndex, enhance = false, night = false, glare = false,
+        noiseReduction = 0f, detail = 0f, sharpness = 0f, hdr = false, naturalColor = true
     )
 
     private fun refreshLook() {
@@ -473,8 +601,30 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(rendererButton, matchWidthWrap())
         rendererButton.setOnClickListener { showRendererPicker(rendererButton) }
-        addInfo(content, capabilities?.summary() ?: "GPU probe belum selesai. Informasi renderer akan tersedia setelah deteksi perangkat.")
-        addInfo(content, "Auto Best: OpenGL ES bila EGL/shader/ukuran tekstur valid; selain itu CPU. Vulkan/Zink tidak dipaksa karena backend foto khusus belum tersedia.")
+        addInfo(content, capabilities?.summary() ?: "GPU dan CPU probe sedang dijalankan di background.")
+        addInfo(content, when {
+            renderer == Renderer.CPU -> "Renderer aktif: CPU Renderer — Automatic CPU Optimization"
+            capabilities?.glAvailable == true -> "Renderer aktif: OpenGL ES — shader test berhasil; fallback CPU tetap tersedia bila render foto gagal."
+            else -> "Renderer dipilih: OpenGL ES. GPU belum lulus probe; foto berikutnya akan memakai CPU fallback dengan alasan yang ditampilkan."
+        })
+
+        addSection(content, "SHADERS")
+        addInfo(content, "Preset aktif: ${ShaderManager.findBuiltin(selectedShaderId)?.manifest?.name ?: ShaderRepository.custom(this).firstOrNull { it.manifest.id == selectedShaderId }?.manifest?.name ?: "Legacy look"}")
+        addSlider(content, "Shader Intensity", shaderIntensity) { shaderIntensity = it; savePrefs() }
+        val shaderButton = Button(this).apply { text = "Open Shader Center"; isAllCaps = false }
+        content.addView(shaderButton, matchWidthWrap())
+        shaderButton.setOnClickListener { openShaderCenter() }
+        addInfo(content, "8 built-in presets · .xshader import · GPU/CPU compatibility · tutorial.")
+
+        addSection(content, "GALLERY & STORAGE")
+        val galleryButton = Button(this).apply { text = "Open XCAM Gallery"; isAllCaps = false }
+        content.addView(galleryButton, matchWidthWrap())
+        galleryButton.setOnClickListener { showGallery() }
+        val folderButton = Button(this).apply { text = "Connect Shared XCAM Folder"; isAllCaps = false }
+        content.addView(folderButton, matchWidthWrap())
+        folderButton.setOnClickListener { storageTreeLauncher.launch(null) }
+        addInfo(content, XcamStorage.folderStatus(this))
+        addInfo(content, "Foto/video: MediaStore XCAM/photos dan XCAM/videos. Hubungkan folder bersama agar struktur folder XCAM tersedia dan shader/config dapat dicerminkan ke XCAM/shaders serta XCAM/config; data shader tetap aman di penyimpanan privat bila akses tidak diberikan.")
 
         addSection(content, "LIVE PHOTO")
         addSwitch(content, "Enable Live Photo", "Rekam klip pendamping 5 detik, lalu ambil foto utama.", livePhotoEnabled) {
@@ -516,60 +666,339 @@ class MainActivity : AppCompatActivity() {
         })
 
         AlertDialog.Builder(this)
-            .setTitle("XCAM 2.0 Settings")
+            .setTitle("XCAM 2.1 Settings")
             .setView(scroll)
             .setPositiveButton("Done", null)
             .show()
     }
 
     private fun showRendererPicker(button: Button) {
-        val info = capabilities ?: RendererCapabilities.detect(this).also { capabilities = it }
-        val vulkanStatus = if (info.vulkanReportedByAndroid) "terdeteksi, backend belum tersedia" else "tidak terdeteksi"
-        val zinkStatus = if (info.zinkDetected) "terdeteksi sebagai driver EGL, bukan backend terpisah" else "tidak terdeteksi"
+        val info = capabilities
+        val gpuAvailable = info?.glAvailable == true
         val labels = arrayOf(
-            "Auto Best Renderer",
-            "Vulkan Renderer — $vulkanStatus",
-            "OpenGL ES Renderer",
-            "Zink Renderer — $zinkStatus",
-            "CPU Fallback"
+            "OpenGL ES — Automatic GPU Compatibility${if (info == null) " · probing" else if (gpuAvailable) " · compatible" else " · probe failed / CPU fallback"}",
+            "CPU Renderer — Automatic CPU Optimization"
         )
         AlertDialog.Builder(this)
-            .setTitle("Manual Renderer Selection")
-            .setSingleChoiceItems(labels, when (renderer) {
-                Renderer.AUTO -> 0
-                Renderer.VULKAN -> 1
-                Renderer.OPENGL -> 2
-                Renderer.ZINK -> 3
-                Renderer.CPU -> 4
-            }) { dialog, which ->
-                when (which) {
-                    0 -> renderer = Renderer.AUTO
-                    1 -> {
-                        toast(if (info.vulkanReportedByAndroid) "Vulkan feature terdeteksi, tetapi backend pemrosesan foto Vulkan belum ada." else "Perangkat tidak melaporkan dukungan Vulkan.")
-                        dialog.dismiss()
-                        return@setSingleChoiceItems
-                    }
-                    2 -> {
-                        if (!info.glAvailable) {
-                            toast("OpenGL ES tidak dapat diinisialisasi pada perangkat ini.")
-                            dialog.dismiss()
-                            return@setSingleChoiceItems
-                        }
-                        renderer = Renderer.OPENGL
-                    }
-                    3 -> {
-                        toast(if (info.zinkDetected) "Zink terdeteksi di bawah stack EGL, tetapi tidak tersedia sebagai backend pilihan terpisah." else "Zink tidak terdeteksi.")
-                        dialog.dismiss()
-                        return@setSingleChoiceItems
-                    }
-                    4 -> renderer = Renderer.CPU
+            .setTitle("XCAM Renderer")
+            .setSingleChoiceItems(labels, if (renderer == Renderer.OPENGL) 0 else 1) { dialog, which ->
+                renderer = if (which == 0) Renderer.OPENGL else Renderer.CPU
+                if (renderer == Renderer.CPU && selectedShaderId.isNotBlank() && ShaderManager.findBuiltin(selectedShaderId) == null) {
+                    selectedShaderId = "xcam_ptgi_hrr"
+                    toast("Custom GLSL hanya berjalan pada OpenGL ES; preset CPU XCAM dipilih.")
                 }
                 savePrefs()
                 button.text = "Renderer: ${renderer.label}"
                 dialog.dismiss()
+                toast(if (renderer == Renderer.OPENGL && !gpuAvailable) {
+                    if (info == null) "Probe GPU belum selesai. Sampai lolos uji, foto akan memakai CPU fallback." else "GPU belum lolos uji. XCAM akan fallback ke CPU dan menampilkan alasannya."
+                } else "Renderer aktif: ${renderer.label}")
+                refreshLook()
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun openShaderCenter() {
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(16))
+        }
+        scroll.addView(content)
+
+        val importButton = Button(this).apply { text = "Import Shader (.xshader)"; isAllCaps = false }
+        content.addView(importButton, matchWidthWrap())
+        importButton.setOnClickListener { importShaderLauncher.launch(arrayOf("application/octet-stream", "application/zip", "*/*")) }
+        val tutorialButton = Button(this).apply { text = "Import & Tutorial"; isAllCaps = false }
+        content.addView(tutorialButton, matchWidthWrap())
+        tutorialButton.setOnClickListener { showShaderTutorial() }
+        addInfo(content, "Renderer saat ini: ${renderer.label}. Shader kustom membutuhkan OpenGL ES dan tidak akan dieksekusi oleh CPU.")
+
+        addSection(content, "BUILT-IN SHADERS")
+        ShaderManager.builtIns().forEach { preset ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = panelDrawable(0xFF171B23.toInt(), 14, 0x3344D9E8)
+            }
+            val title = TextView(this).apply {
+                text = preset.manifest.name + if (selectedShaderId == preset.manifest.id) "  ✓ ACTIVE" else ""
+                textSize = 14f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
+            }
+            val description = TextView(this).apply {
+                text = preset.manifest.description + "\nCompatibility: ${preset.compatibility.label}"
+                textSize = 11f; setTextColor(0xFFB9C2CF.toInt()); setPadding(0, dp(3), 0, dp(6))
+            }
+            row.addView(title); row.addView(description)
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val select = Button(this).apply { text = "Apply"; isAllCaps = false }
+            val preview = Button(this).apply { text = "Preview"; isAllCaps = false }
+            val details = Button(this).apply { text = "Details"; isAllCaps = false }
+            actions.addView(select, LinearLayout.LayoutParams(0, dp(44), 1f))
+            actions.addView(preview, LinearLayout.LayoutParams(0, dp(44), 1f))
+            actions.addView(details, LinearLayout.LayoutParams(0, dp(44), 1f))
+            row.addView(actions)
+            val reset = Button(this).apply { text = "Reset"; isAllCaps = false }
+            actions.addView(reset, LinearLayout.LayoutParams(0, dp(44), 1f))
+            select.setOnClickListener {
+                selectedShaderId = preset.manifest.id
+                filter = 0
+                savePrefs(); refreshLook()
+                toast("${preset.manifest.name} diterapkan · CPU equivalent tersedia")
+            }
+            reset.setOnClickListener {
+                selectedShaderId = preset.manifest.id
+                filter = 0
+                shaderIntensity = 80
+                savePrefs(); refreshLook()
+                toast("${preset.manifest.name}: intensitas direset ke 80%")
+            }
+            preview.setOnClickListener { showShaderPreview(ShaderBundle(preset.manifest, preset.fragmentSource, null, null, false), preset.cpuFilterIndex) }
+            details.setOnClickListener {
+                AlertDialog.Builder(this).setTitle(preset.manifest.name)
+                    .setMessage("${preset.manifest.description}\n\nGPU: GLSL ES 1.00+\nCPU: preset ekuivalen tersedia\nIntensity: ${shaderIntensity}%\n\nPTGI HRR adalah nama preset visual XCAM, bukan klaim ray tracing atau AI.")
+                    .setPositiveButton("OK", null).show()
+            }
+            content.addView(row, matchWidthWrap())
+            (row.layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = dp(8)
+        }
+
+        addSection(content, "IMPORTED CUSTOM SHADERS")
+        val custom = ShaderManager.custom(this)
+        if (custom.isEmpty()) addInfo(content, "Belum ada custom shader. Import paket .xshader untuk menambahkannya.")
+        custom.forEach { bundle ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = panelDrawable(0xFF171B23.toInt(), 14, 0x3344D9E8)
+            }
+            val title = TextView(this).apply {
+                text = bundle.manifest.name + if (selectedShaderId == bundle.manifest.id) "  ✓ ACTIVE" else ""
+                textSize = 14f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
+            }
+            val gpuStatus = when {
+                capabilities == null -> "GPU probe pending"
+                capabilities?.glAvailable == true -> "GPU EGL + shader test passed"
+                else -> "GPU probe failed · render unavailable"
+            }
+            val detail = TextView(this).apply {
+                text = "${bundle.manifest.author} · v${bundle.manifest.version}\nOpenGL ES only · min GLES ${bundle.manifest.minGlesVersion} · $gpuStatus\n${bundle.manifest.description}"
+                textSize = 11f; setTextColor(0xFFB9C2CF.toInt()); setPadding(0, dp(3), 0, dp(6))
+            }
+            row.addView(title); row.addView(detail)
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val apply = Button(this).apply { text = "Apply"; isAllCaps = false }
+            val preview = Button(this).apply { text = "Preview"; isAllCaps = false }
+            val more = Button(this).apply { text = "Manage"; isAllCaps = false }
+            val reset = Button(this).apply { text = "Reset"; isAllCaps = false }
+            listOf(apply, preview, more, reset).forEach { actions.addView(it, LinearLayout.LayoutParams(0, dp(44), 1f)) }
+            row.addView(actions)
+            apply.setOnClickListener {
+                when {
+                    renderer != Renderer.OPENGL -> toast("${bundle.manifest.name} hanya mendukung OpenGL ES. Pilih OpenGL ES di Settings.")
+                    capabilities == null -> toast("Probe GPU belum selesai. Coba Apply kembali setelah informasi GPU muncul.")
+                    capabilities?.glAvailable != true -> toast("GPU tidak lulus uji EGL/shader. Custom GLSL tidak diaktifkan; gunakan preset CPU XCAM.")
+                    else -> {
+                        selectedShaderId = bundle.manifest.id
+                        filter = 0
+                        savePrefs(); refreshLook()
+                        toast("${bundle.manifest.name} dipilih; GLSL akan diterapkan saat render foto.")
+                    }
+                }
+            }
+            preview.setOnClickListener { showShaderPreview(bundle, null) }
+            more.setOnClickListener { showCustomShaderActions(bundle) }
+            reset.setOnClickListener {
+                bundle.manifest.parameters.forEach { parameter -> customShaderParameters[parameter.name] = parameter.defaultValue }
+                shaderIntensity = 80
+                savePrefs()
+                toast("${bundle.manifest.name}: intensitas dan parameter dikembalikan ke default")
+            }
+            content.addView(row, matchWidthWrap())
+            (row.layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = dp(8)
+        }
+
+        addSection(content, "SHADER CONTROL")
+        addSlider(content, "Shader Intensity", shaderIntensity) { shaderIntensity = it; savePrefs() }
+        val reset = Button(this).apply { text = "Reset to XCAM PTGI HRR"; isAllCaps = false }
+        content.addView(reset, matchWidthWrap())
+        reset.setOnClickListener {
+            selectedShaderId = "xcam_ptgi_hrr"; filter = 0; shaderIntensity = 80
+            savePrefs(); refreshLook(); toast("Preset XCAM PTGI HRR dipulihkan")
+        }
+
+        AlertDialog.Builder(this).setTitle("XCAM Shader Center")
+            .setView(scroll).setPositiveButton("Done", null).show()
+    }
+
+    private fun showCustomShaderActions(bundle: ShaderBundle) {
+        val options = arrayOf("Shader Details", "Adjust Parameters", "Preview Shader", "Export .xshader", "Remove Custom Shader")
+        AlertDialog.Builder(this).setTitle(bundle.manifest.name).setItems(options) { _, index ->
+            when (index) {
+                0 -> AlertDialog.Builder(this).setTitle("Shader Details").setMessage(
+                    "${bundle.manifest.name}\nID: ${bundle.manifest.id}\nAuthor: ${bundle.manifest.author}\nVersion: ${bundle.manifest.version}\nMinimum GLES: ${bundle.manifest.minGlesVersion}\nCompatibility: OpenGL ES only\n\n${bundle.manifest.description}\n\nVertex contract: aPosition, aTexCoord, vTexCoord\nFragment contract: uTexture, vTexCoord, uIntensity\nCPU execution: not supported"
+                ).setPositiveButton("OK", null).show()
+                1 -> showCustomShaderParameters(bundle)
+                2 -> showShaderPreview(bundle, null)
+                3 -> {
+                    pendingShaderExport = bundle
+                    val safeName = bundle.manifest.name.replace(Regex("[^A-Za-z0-9_-]"), "_").take(40)
+                    exportShaderLauncher.launch("$safeName.xshader")
+                }
+                4 -> AlertDialog.Builder(this).setTitle("Remove shader?")
+                    .setMessage("${bundle.manifest.name} akan dihapus dari custom shader XCAM. Preset bawaan tidak terpengaruh.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Remove") { _, _ ->
+                        if (ShaderRepository.remove(this, bundle.manifest.id)) {
+                            if (selectedShaderId == bundle.manifest.id) selectedShaderId = "xcam_ptgi_hrr"
+                            savePrefs(); refreshLook(); toast("Custom shader dihapus")
+                            openShaderCenter()
+                        } else toast("Shader tidak dapat dihapus")
+                    }.show()
+            }
+        }.show()
+    }
+
+    private fun showCustomShaderParameters(bundle: ShaderBundle) {
+        if (bundle.manifest.parameters.isEmpty()) {
+            toast("Shader ini tidak mendeklarasikan parameter tambahan.")
+            return
+        }
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(8), dp(18), dp(12)) }
+        scroll.addView(content)
+        bundle.manifest.parameters.forEach { parameter ->
+            val current = customShaderParameters[parameter.name] ?: parameter.defaultValue
+            val range = (parameter.maxValue - parameter.minValue).takeIf { it > 0f } ?: 1f
+            val progress = (((current - parameter.minValue) / range) * 100f).roundToInt().coerceIn(0, 100)
+            addSlider(content, parameter.name, progress) { value ->
+                customShaderParameters[parameter.name] = parameter.minValue + range * value / 100f
+                savePrefs()
+            }
+            addInfo(content, "${parameter.minValue} – ${parameter.maxValue} · default ${parameter.defaultValue}")
+        }
+        AlertDialog.Builder(this).setTitle("${bundle.manifest.name} · Parameters")
+            .setView(scroll).setPositiveButton("Done", null).setNegativeButton("Reset") { _, _ ->
+                bundle.manifest.parameters.forEach { customShaderParameters[it.name] = it.defaultValue }
+                savePrefs()
+            }.show()
+    }
+
+    private fun showShaderTutorial() {
+        val text = TextView(this).apply {
+            text = """
+                Cara Import Custom Shader
+
+                1. Siapkan file shader dengan format .xshader (paket ZIP).
+                2. Buka XCAM → Settings → Custom Shaders.
+                3. Tekan Import Shader dan pilih file dari penyimpanan.
+                4. XCAM memeriksa manifest, ukuran, path ZIP, source GLSL, dan minimum GLES.
+                5. XCAM membuat EGL context lalu menguji compile dan link shader.
+                6. Jika valid, shader tersimpan di XCAM/shaders dan daftar Custom Shaders.
+                7. Tekan Preview untuk mencoba pada foto terakhir atau gambar contoh.
+                8. Tekan Apply untuk memilih shader. Shader diterapkan saat render foto.
+
+                Struktur paket:
+                MyShader.xshader
+                ├── manifest.json
+                ├── preview.png (opsional)
+                └── shaders/
+                    ├── fragment.glsl
+                    └── vertex.glsl (opsional)
+
+                Contract GLSL:
+                - Fragment: varying vec2 vTexCoord
+                - Fragment: uniform sampler2D uTexture
+                - Fragment: uniform float uIntensity (0.0–1.0)
+                - Vertex custom: aPosition, aTexCoord, vTexCoord
+                - Parameter manifest: uniform float saja
+                - Shader hasil import disimpan di area privat XCAM terlebih dahulu. Jika folder bersama XCAM telah dipilih di Settings, paket juga disalin ke XCAM/shaders.
+
+                CPU compatibility:
+                GLSL tidak dijalankan oleh CPU. Custom shader hanya tampil sebagai OpenGL ES only. Jika GPU tidak kompatibel, XCAM memberi tahu dan memakai fallback CPU tanpa mengaku shader berhasil.
+
+                Keamanan:
+                XCAM tidak mengeksekusi script atau file biner dari paket. File ZIP yang tidak dikenal, path traversal, loop while/do, source terlalu besar, dan shader yang gagal compile akan ditolak.
+            """.trimIndent()
+            textSize = 13f; setTextColor(Color.WHITE); setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(text) }
+        AlertDialog.Builder(this).setTitle("Import & Tutorial")
+            .setView(scroll).setPositiveButton("Import Shader") { _, _ ->
+                importShaderLauncher.launch(arrayOf("application/octet-stream", "application/zip", "*/*"))
+            }.setNegativeButton("Close", null).show()
+    }
+
+    private fun showShaderPreview(bundle: ShaderBundle, cpuFilterIndex: Int?) {
+        val image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
+        val info = TextView(this).apply { text = "Rendering preview…"; setTextColor(Color.WHITE); textSize = 12f; setPadding(dp(8), dp(6), dp(8), dp(6)) }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            addView(image, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(340)))
+            addView(info, matchWidthWrap())
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Shader Preview · ${bundle.manifest.name}")
+            .setView(layout).setPositiveButton("Close", null).create()
+        dialog.show()
+        lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.Default) {
+                var source: Bitmap? = null
+                var output: Bitmap? = null
+                var status = ""
+                try {
+                    source = withContext(Dispatchers.IO) {
+                        val uri = lastUri?.takeIf { !lastMediaIsVideo }
+                        if (uri != null) contentResolver.loadThumbnail(uri, Size(640, 640), null)
+                        else bundle.previewBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } ?: makePreviewBitmap()
+                    }
+                    if (source == null) return@withContext null
+                    if (bundle.custom && renderer != Renderer.OPENGL) {
+                        status = "Tidak kompatibel dengan CPU. Shader GLSL tidak dijalankan; pilih OpenGL ES untuk preview."
+                    } else if (renderer == Renderer.OPENGL) {
+                        output = ShaderRenderer.render(source!!, bundle, shaderIntensity / 100f, customShaderParameters)
+                        status = if (output != null) "Intensity ${shaderIntensity}% · OpenGL ES fragment shader berhasil dirender."
+                            else "Render GPU gagal. Preview menampilkan foto sumber; shader tidak diterapkan."
+                    } else {
+                        val effected = CpuProcessor.process(source!!, buildLook(cpuFilterIndex ?: 0))
+                        output = CpuProcessor.blend(source!!, effected, shaderIntensity / 100f)
+                        if (!effected.isRecycled) effected.recycle()
+                        status = "Intensity ${shaderIntensity}% · CPU preset equivalent."
+                    }
+                    val displayed = output ?: source
+                    Triple(displayed, status, output != null)
+                } catch (error: Throwable) {
+                    output?.takeIf { it !== source && !it.isRecycled }?.recycle()
+                    output = null
+                    status = "Preview gagal: ${error.message ?: "renderer tidak tersedia"}. Foto sumber tetap aman."
+                    Triple(source, status, false)
+                } finally {
+                    source?.takeIf { it !== output && !it.isRecycled }?.recycle()
+                }
+            }
+            if (dialog.isShowing) {
+                if (outcome?.first != null) {
+                    image.setImageBitmap(outcome.first)
+                    info.text = outcome.second
+                    dialog.setOnDismissListener { outcome.first.takeIf { !it.isRecycled }?.recycle() }
+                } else info.text = outcome?.second ?: "Preview gagal: gambar sumber tidak tersedia."
+            } else outcome?.first?.takeIf { !it.isRecycled }?.recycle()
+        }
+    }
+
+    private fun makePreviewBitmap(): Bitmap {
+        val width = 640; val height = 420
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(width * height)
+        for (y in 0 until height) for (x in 0 until width) {
+            val r = (35 + 180f * x / width).toInt().coerceIn(0, 255)
+            val g = (28 + 165f * y / height).toInt().coerceIn(0, 255)
+            val b = (78 + 110f * (1f - x.toFloat() / width)).toInt().coerceIn(0, 255)
+            pixels[y * width + x] = Color.rgb(r, g, b)
+        }
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+        return bitmap
     }
 
     private fun addSection(parent: LinearLayout, title: String) {
@@ -824,8 +1253,11 @@ class MainActivity : AppCompatActivity() {
             b.flashView.animate().alpha(0f).setDuration(160).start()
         }
         val tempFile = File(cacheDir, "cap_${System.currentTimeMillis()}.jpg")
-        val look = curLook()
         val selectedRenderer = renderer
+        val look = captureLook(selectedRenderer)
+        val shaderId = selectedShaderId
+        val selectedShaderIntensity = shaderIntensity / 100f
+        val selectedParameters = customShaderParameters.toMap()
         val options = PhotoOutputOptions(compareOriginal, watermarkEnabled, watermarkOpacity, watermarkSize, livePhotoTransition)
         capture.takePicture(
             ImageCapture.OutputFileOptions.Builder(tempFile).build(),
@@ -835,7 +1267,7 @@ class MainActivity : AppCompatActivity() {
                     lifecycleScope.launch {
                         val message = try {
                             withContext(Dispatchers.Default) {
-                                processAndSave(tempFile, look, selectedRenderer, livePhotoId, options)
+                                processAndSave(tempFile, look, selectedRenderer, livePhotoId, options, shaderId, selectedShaderIntensity, selectedParameters)
                             }
                         } catch (error: Throwable) {
                             "Gagal memproses: ${error.message ?: error.javaClass.simpleName}"
@@ -874,13 +1306,16 @@ class MainActivity : AppCompatActivity() {
         look: Look,
         selectedRenderer: Renderer,
         livePhotoId: String?,
-        options: PhotoOutputOptions
+        options: PhotoOutputOptions,
+        shaderId: String?,
+        selectedShaderIntensity: Float,
+        selectedShaderParameters: Map<String, Float>
     ): String {
         val startedAt = System.currentTimeMillis()
         val outputId = livePhotoId ?: stamp()
         var originalUri: Uri? = null
         if (options.saveOriginal) {
-            originalUri = copyOriginalToMediaStore(sourceFile, outputId)
+            originalUri = copyOriginalToMediaStore(sourceFile, outputId, livePhotoId != null)
                 ?: return "Gagal menyimpan foto original untuk perbandingan"
         }
 
@@ -891,6 +1326,7 @@ class MainActivity : AppCompatActivity() {
         var sampleSize = 1
         var decoded: Bitmap? = null
         var processed: ImageProcessor.Result? = null
+        var inFlightResult: ImageProcessor.Result? = null
         while (sampleSize <= 64 && processed == null) {
             try {
                 decoded = BitmapFactory.decodeFile(
@@ -910,12 +1346,55 @@ class MainActivity : AppCompatActivity() {
                     if (rotated !== decoded) decoded!!.recycle()
                     decoded = rotated
                 }
-                processed = ImageProcessor.run(decoded!!, look, selectedRenderer)
+                var result = ImageProcessor.run(decoded!!, look, selectedRenderer)
+                inFlightResult = result
+                val builtin = shaderId?.let { ShaderManager.findBuiltin(it) }
+                val custom = if (builtin == null && !shaderId.isNullOrBlank()) ShaderRepository.getCustom(this, shaderId) else null
+                val bundle = builtin?.let { ShaderBundle(it.manifest, it.fragmentSource, null, null, false) } ?: custom
+                if (builtin != null && selectedRenderer == Renderer.CPU) {
+                    val presetBitmap = CpuProcessor.process(result.bitmap, cpuPresetLook(builtin.cpuFilterIndex ?: 0))
+                    val blended = CpuProcessor.blend(result.bitmap, presetBitmap, selectedShaderIntensity)
+                    if (!presetBitmap.isRecycled) presetBitmap.recycle()
+                    if (result.bitmap !== decoded && !result.bitmap.isRecycled) result.bitmap.recycle()
+                    result = ImageProcessor.Result(blended, "CPU Renderer + ${builtin.manifest.name} (CPU equivalent)", null)
+                } else if (bundle != null && selectedRenderer == Renderer.OPENGL) {
+                    val shaderBitmap = ShaderRenderer.render(result.bitmap, bundle, selectedShaderIntensity, selectedShaderParameters)
+                    if (shaderBitmap != null) {
+                        if (result.bitmap !== decoded && !result.bitmap.isRecycled) result.bitmap.recycle()
+                        result = ImageProcessor.Result(shaderBitmap, "${result.engine} + ${bundle.manifest.name}", result.fallbackReason)
+                    } else if (builtin != null) {
+                        // If the custom pass fails, use the mapped CPU equivalent rather than claiming GPU success.
+                        val baseBitmap = CpuProcessor.process(decoded!!, buildLook(0))
+                        val presetBitmap = CpuProcessor.process(baseBitmap, cpuPresetLook(builtin.cpuFilterIndex ?: 0))
+                        val cpuBitmap = CpuProcessor.blend(baseBitmap, presetBitmap, selectedShaderIntensity)
+                        if (!baseBitmap.isRecycled) baseBitmap.recycle()
+                        if (!presetBitmap.isRecycled) presetBitmap.recycle()
+                        if (!result.bitmap.isRecycled && result.bitmap !== decoded) result.bitmap.recycle()
+                        result = ImageProcessor.Result(cpuBitmap, "CPU fallback + ${builtin.manifest.name} (CPU equivalent)", "OpenGL preset shader gagal dirender; preset CPU equivalent dipakai.")
+                    } else {
+                        if (!result.bitmap.isRecycled && result.bitmap !== decoded) result.bitmap.recycle()
+                        result = ImageProcessor.Result(
+                            CpuProcessor.process(decoded!!, look), "CPU fallback",
+                            "Custom GLSL gagal dirender pada GPU; shader tidak diterapkan dan foto disimpan melalui jalur CPU dasar."
+                        )
+                    }
+                } else if (bundle != null && selectedRenderer == Renderer.CPU && custom != null) {
+                    result = ImageProcessor.Result(
+                        result.bitmap, result.engine,
+                        "${result.fallbackReason?.plus(" · ").orEmpty()}Custom GLSL hanya mendukung OpenGL ES; shader tidak diterapkan pada CPU."
+                    )
+                }
+                processed = result
+                inFlightResult = null
             } catch (memory: OutOfMemoryError) {
+                inFlightResult?.bitmap?.takeIf { it !== decoded && !it.isRecycled }?.recycle()
+                inFlightResult = null
                 decoded?.takeIf { !it.isRecycled }?.recycle()
                 decoded = null
                 sampleSize *= 2
             } catch (error: Throwable) {
+                inFlightResult?.bitmap?.takeIf { it !== decoded && !it.isRecycled }?.recycle()
+                inFlightResult = null
                 decoded?.takeIf { !it.isRecycled }?.recycle()
                 decoded = null
                 throw error
@@ -929,8 +1408,9 @@ class MainActivity : AppCompatActivity() {
             if (options.watermark) {
                 applyWatermark(finalBitmap, options.watermarkOpacity, options.watermarkSize)
             }
-            val path = if (livePhotoId != null) "Pictures/XCAM/LivePhoto" else "Pictures/XCAM"
-            val finalUri = saveBitmapToMediaStore(finalBitmap, "XCAM_$outputId.jpg", path)
+            val path = if (livePhotoId != null) "XCAM/photos/livephoto" else "XCAM/photos"
+            val finalName = if (livePhotoId != null) "XCAM_LIVE_$outputId.jpg" else "XCAM_$outputId.jpg"
+            val finalUri = saveBitmapToMediaStore(finalBitmap, finalName, path)
                 ?: return "Gagal menyimpan foto final"
             val thumbnail = Bitmap.createScaledBitmap(
                 finalBitmap,
@@ -977,11 +1457,11 @@ class MainActivity : AppCompatActivity() {
         canvas.drawText("XCAM By @RexStudio", margin, bitmap.height - margin, paint)
     }
 
-    private fun copyOriginalToMediaStore(source: File, id: String): Uri? {
+    private fun copyOriginalToMediaStore(source: File, id: String, isLivePhoto: Boolean): Uri? {
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "XCAM_${id}_ORIGINAL.jpg")
+            put(MediaStore.Images.Media.DISPLAY_NAME, if (isLivePhoto) "XCAM_LIVE_${id}_ORIGINAL.jpg" else "XCAM_${id}_ORIGINAL.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/XCAM/Originals")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "XCAM/photos/originals")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
@@ -1070,7 +1550,7 @@ class MainActivity : AppCompatActivity() {
         }
         val live = livePhotoId != null
         val displayName = if (live) "XCAM_LIVE_$livePhotoId.mp4" else "XCAM_${stamp()}.mp4"
-        val relativePath = if (live) "Movies/XCAM/LivePhoto" else "Movies/XCAM"
+        val relativePath = "XCAM/videos"
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -1145,6 +1625,419 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- gallery
 
+    private suspend fun queryGalleryItems(): List<GalleryItem> = withContext(Dispatchers.IO) {
+        fun queryImages(): List<GalleryMedia> {
+            val list = mutableListOf<GalleryMedia>()
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.MIME_TYPE, MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.SIZE, MediaStore.Images.Media.WIDTH,
+                MediaStore.Images.Media.HEIGHT, MediaStore.Images.Media.RELATIVE_PATH
+            )
+            val selection = "((${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?) OR (${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?)) AND ${MediaStore.Images.Media.DISPLAY_NAME} NOT LIKE ?"
+            val args = arrayOf("XCAM/photos/%", "Pictures/XCAM/%", "%_ORIGINAL.%")
+            contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, selection, args,
+                "${MediaStore.Images.Media.DATE_ADDED} DESC")?.use { cursor ->
+                val id = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val name = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                val mime = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
+                val date = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                val size = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+                val width = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
+                val height = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+                while (cursor.moveToNext() && list.size < 500) {
+                    val displayName = cursor.getString(name) ?: "XCAM photo"
+                    val liveId = Regex("^XCAM_LIVE_(.+)\\.jpe?g$", RegexOption.IGNORE_CASE).find(displayName)?.groupValues?.getOrNull(1)
+                    list += GalleryMedia(
+                        ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cursor.getLong(id)),
+                        displayName, cursor.getString(mime) ?: "image/jpeg", false,
+                        cursor.getLong(date), cursor.getLong(size), cursor.getInt(width), cursor.getInt(height), 0L, liveId
+                    )
+                }
+            }
+            return list
+        }
+        fun queryVideos(): List<GalleryMedia> {
+            val list = mutableListOf<GalleryMedia>()
+            val projection = arrayOf(
+                MediaStore.Video.Media._ID, MediaStore.Video.Media.DISPLAY_NAME,
+                MediaStore.Video.Media.MIME_TYPE, MediaStore.Video.Media.DATE_ADDED,
+                MediaStore.Video.Media.SIZE, MediaStore.Video.Media.WIDTH,
+                MediaStore.Video.Media.HEIGHT, MediaStore.Video.Media.DURATION,
+                MediaStore.Video.Media.RELATIVE_PATH
+            )
+            val selection = "(${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?) OR (${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?)"
+            val args = arrayOf("XCAM/videos/%", "Movies/XCAM/%")
+            contentResolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, projection, selection, args,
+                "${MediaStore.Video.Media.DATE_ADDED} DESC")?.use { cursor ->
+                val id = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                val name = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                val mime = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
+                val date = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+                val size = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+                val width = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
+                val height = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
+                val duration = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+                while (cursor.moveToNext() && list.size < 500) {
+                    val displayName = cursor.getString(name) ?: "XCAM video"
+                    val liveId = Regex("^XCAM_LIVE_(.+)\\.mp4$", RegexOption.IGNORE_CASE).find(displayName)?.groupValues?.getOrNull(1)?.removePrefix("LIVE_")
+                    list += GalleryMedia(
+                        ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cursor.getLong(id)),
+                        displayName, cursor.getString(mime) ?: "video/mp4", true,
+                        cursor.getLong(date), cursor.getLong(size), cursor.getInt(width), cursor.getInt(height), cursor.getLong(duration), liveId
+                    )
+                }
+            }
+            return list
+        }
+
+        val photos = queryImages()
+        val videos = queryVideos()
+        val liveIds = (photos.mapNotNull { it.liveId } + videos.mapNotNull { it.liveId }).toSet()
+        val consumedPhotos = mutableSetOf<Uri>()
+        val consumedVideos = mutableSetOf<Uri>()
+        val items = mutableListOf<GalleryItem>()
+        liveIds.forEach { liveId ->
+            val photo = photos.firstOrNull { it.liveId == liveId }
+            val video = videos.firstOrNull { it.liveId == liveId }
+            if (photo != null) consumedPhotos += photo.uri
+            if (video != null) consumedVideos += video.uri
+            items += GalleryItem(photo, video)
+        }
+        photos.filter { it.uri !in consumedPhotos }.forEach { items += GalleryItem(it, null) }
+        videos.filter { it.uri !in consumedVideos }.forEach { items += GalleryItem(null, it) }
+        items.sortedByDescending { it.timestamp }
+    }
+
+    private fun showGallery() {
+        lifecycleScope.launch {
+            val items = queryGalleryItems()
+            val scroll = ScrollView(this@MainActivity)
+            val content = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(12))
+            }
+            val tabs = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            val allButton = Button(this@MainActivity).apply { text = "All"; isAllCaps = false }
+            val photoButton = Button(this@MainActivity).apply { text = "Photos"; isAllCaps = false }
+            val videoButton = Button(this@MainActivity).apply { text = "Videos"; isAllCaps = false }
+            listOf(allButton, photoButton, videoButton).forEach { tabs.addView(it, LinearLayout.LayoutParams(0, dp(44), 1f)) }
+            content.addView(tabs)
+            val status = TextView(this@MainActivity).apply {
+                text = if (items.isEmpty()) "Belum ada foto atau video XCAM. Ambil foto untuk mulai mengisi galeri." else "${items.size} item · newest first · Live Photo pairs grouped"
+                textSize = 12f; setTextColor(0xFFB9C2CF.toInt()); setPadding(dp(4), dp(6), dp(4), dp(8))
+            }
+            content.addView(status)
+            val grid = GridLayout(this@MainActivity).apply { columnCount = 3; alignmentMode = GridLayout.ALIGN_MARGINS }
+            content.addView(grid, matchWidthWrap())
+            val moreButton = Button(this@MainActivity).apply { text = "Load more"; isAllCaps = false; visibility = View.GONE }
+            content.addView(moreButton, matchWidthWrap())
+            scroll.addView(content)
+            val dialog = AlertDialog.Builder(this@MainActivity).setTitle("XCAM Gallery")
+                .setView(scroll).setPositiveButton("Close", null).create()
+
+            var activeMode = "all"
+            var pageSize = 36
+            fun renderGrid(mode: String, resetPage: Boolean = false) {
+                if (resetPage || mode != activeMode) pageSize = 36
+                activeMode = mode
+                grid.removeAllViews()
+                val filtered = items.filter { item -> when (mode) {
+                    "photos" -> item.photo != null
+                    "videos" -> item.video != null && item.photo == null
+                    else -> true
+                } }
+                status.text = if (filtered.isEmpty()) "Tidak ada media pada tab ini." else "${filtered.size} item · sorted by capture date · Live Photo pairs grouped"
+                val columns = 3
+                val cellSize = ((resources.displayMetrics.widthPixels - dp(44)) / columns).coerceAtLeast(dp(84))
+                filtered.take(pageSize).forEachIndexed { index, item ->
+                    val cell = FrameLayout(this@MainActivity).apply {
+                        background = panelDrawable(0xFF171B23.toInt(), 12, 0x2244D9E8)
+                        clipToOutline = true
+                        setOnClickListener { showGalleryItemActions(item) }
+                    }
+                    val image = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP; setBackgroundColor(0xFF20242D.toInt()) }
+                    cell.addView(image, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                    val label = TextView(this@MainActivity).apply {
+                        text = when {
+                            item.isLive -> "LIVE PHOTO"
+                            item.video != null -> "VIDEO"
+                            else -> "PHOTO"
+                        }
+                        textSize = 9f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
+                        setPadding(dp(5), dp(3), dp(5), dp(3))
+                        background = panelDrawable(0xCC11151C.toInt(), 8, 0)
+                    }
+                    val labelParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.BOTTOM or android.view.Gravity.START)
+                    labelParams.setMargins(dp(4), dp(4), dp(4), dp(4)); cell.addView(label, labelParams)
+                    val params = GridLayout.LayoutParams(GridLayout.spec(index / columns), GridLayout.spec(index % columns)).apply {
+                        width = cellSize; height = cellSize
+                        setMargins(dp(3), dp(3), dp(3), dp(3))
+                    }
+                    grid.addView(cell, params)
+                    val primary = item.photo ?: item.video
+                    if (primary != null) lifecycleScope.launch {
+                        val bitmap = withContext(Dispatchers.IO) {
+                            val cached = galleryThumbCache.get(primary.uri.toString())
+                            cached ?: try {
+                                contentResolver.loadThumbnail(primary.uri, Size(256, 256), null)?.also {
+                                    galleryThumbCache.put(primary.uri.toString(), it)
+                                }
+                            } catch (_: Exception) { null }
+                        }
+                        if (bitmap != null) image.setImageBitmap(bitmap)
+                    }
+                }
+                moreButton.visibility = if (filtered.size > pageSize) View.VISIBLE else View.GONE
+                moreButton.text = "Load more · ${filtered.size - pageSize} remaining"
+            }
+            allButton.setOnClickListener { renderGrid("all", true) }
+            photoButton.setOnClickListener { renderGrid("photos", true) }
+            videoButton.setOnClickListener { renderGrid("videos", true) }
+            moreButton.setOnClickListener { pageSize += 36; renderGrid(activeMode) }
+            renderGrid("all", true)
+            val refreshGallery = { renderGrid(activeMode, true) }
+            galleryRefreshCallback = refreshGallery
+            dialog.setOnDismissListener { if (galleryRefreshCallback === refreshGallery) galleryRefreshCallback = null }
+            dialog.show()
+            dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.96f).toInt(), (resources.displayMetrics.heightPixels * 0.88f).toInt())
+        }
+    }
+
+    private fun showGalleryItemActions(item: GalleryItem) {
+        val choices = when {
+            item.isLive -> arrayOf("Play Live Photo", "Open still photo", "Play motion video", "Share photo", "Share video", "Export photo", "Export video", "Export Live Photo package", "Photo information", "Delete Live Photo pair")
+            item.video != null -> arrayOf("Play video", "Share video", "Export video", "Video information", "Delete video")
+            else -> arrayOf("View photo", "Share photo", "Export photo", "Compare original", "Photo information", "Delete photo")
+        }
+        AlertDialog.Builder(this).setTitle(item.title).setItems(choices) { _, which ->
+            when (choices[which]) {
+                "Play Live Photo" -> {
+                    val photo = item.photo; val video = item.video
+                    if (photo != null && video != null) previewLivePhoto(photo.uri, video.uri) else toast("Pasangan Live Photo tidak lengkap")
+                }
+                "Open still photo", "View photo" -> item.photo?.let { showGalleryPhotoPreview(it) }
+                "Play motion video", "Play video" -> item.video?.let { showVideoPlayer(it) }
+                "Share photo" -> item.photo?.let { shareUri(it.uri, it.mime) }
+                "Share video" -> item.video?.let { shareUri(it.uri, it.mime) }
+                "Export photo" -> item.photo?.let { exportGalleryMedia(it) }
+                "Export video" -> item.video?.let { exportGalleryMedia(it) }
+                "Export Live Photo package" -> exportGalleryLivePackage(item)
+                "Compare original" -> item.photo?.let { openOriginalComparison(it) }
+                "Photo information" -> item.photo?.let { showMediaInfo(it) }
+                "Video information" -> item.video?.let { showMediaInfo(it) }
+                "Delete photo" -> item.photo?.let { confirmDeleteGalleryItem(item) }
+                "Delete video", "Delete Live Photo pair" -> confirmDeleteGalleryItem(item)
+            }
+        }.show()
+    }
+
+    private fun showVideoPlayer(media: GalleryMedia) {
+        val player = VideoView(this)
+        player.setVideoURI(media.uri)
+        player.setMediaController(android.widget.MediaController(this).apply { setAnchorView(player) })
+        val layout = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(player, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(300), android.view.Gravity.CENTER))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(media.displayName)
+            .setView(layout).setPositiveButton("Close", null).create()
+        dialog.setOnDismissListener { player.stopPlayback() }
+        dialog.show()
+        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.94f).toInt(), dp(390))
+        player.start()
+    }
+
+    /** Full-screen gallery preview with bounded pinch zoom and panning on a decoded thumbnail. */
+    private fun showGalleryPhotoPreview(media: GalleryMedia) {
+        val image = ImageView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            scaleType = ImageView.ScaleType.MATRIX
+            contentDescription = media.displayName
+        }
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(image, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(media.displayName)
+            .setView(frame).setPositiveButton("Close", null).create()
+        val matrix = Matrix()
+        var loaded: Bitmap? = null
+        var zoom = 1f
+        var lastX = 0f
+        var lastY = 0f
+        val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val next = (zoom * detector.scaleFactor).coerceIn(1f, 5f)
+                val applied = next / zoom
+                zoom = next
+                matrix.postScale(applied, applied, detector.focusX, detector.focusY)
+                image.imageMatrix = matrix
+                return true
+            }
+        })
+        image.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { lastX = event.x; lastY = event.y }
+                MotionEvent.ACTION_MOVE -> if (!scaleDetector.isInProgress && zoom > 1f) {
+                    matrix.postTranslate(event.x - lastX, event.y - lastY)
+                    image.imageMatrix = matrix
+                    lastX = event.x; lastY = event.y
+                }
+            }
+            true
+        }
+        dialog.setOnDismissListener { loaded?.takeIf { !it.isRecycled }?.recycle(); loaded = null }
+        dialog.show()
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        lifecycleScope.launch {
+            val bitmap = withContext(Dispatchers.IO) {
+                try { contentResolver.loadThumbnail(media.uri, Size(2048, 2048), null) } catch (_: Exception) { null }
+            }
+            if (!dialog.isShowing || bitmap == null) {
+                bitmap?.takeIf { !it.isRecycled }?.recycle()
+                return@launch
+            }
+            loaded = bitmap
+            image.setImageBitmap(bitmap)
+            image.doOnLayout {
+                val fit = min(it.width.toFloat() / bitmap.width, it.height.toFloat() / bitmap.height).coerceAtMost(1f)
+                matrix.reset()
+                matrix.setScale(fit, fit)
+                matrix.postTranslate((it.width - bitmap.width * fit) / 2f, (it.height - bitmap.height * fit) / 2f)
+                image.imageMatrix = matrix
+            }
+        }
+    }
+
+    private fun showMediaInfo(media: GalleryMedia) {
+        val date = java.text.DateFormat.getDateTimeInstance().format(Date(media.dateAdded * 1000L))
+        val details = buildString {
+            append(media.displayName).append("\n")
+            append("MIME: ").append(media.mime).append("\n")
+            append("Date: ").append(date).append("\n")
+            append("Size: ").append(String.format(Locale.US, "%.2f MB", media.sizeBytes / 1048576.0)).append("\n")
+            if (media.width > 0) append("Resolution: ").append(media.width).append(" × ").append(media.height).append("\n")
+            if (media.isVideo) append("Duration: ").append(String.format(Locale.US, "%.1f seconds", media.durationMs / 1000.0)).append("\n")
+            if (media.liveId != null) append("Live Photo Session: ").append(media.liveId)
+        }
+        AlertDialog.Builder(this).setTitle("Media information").setMessage(details).setPositiveButton("OK", null).show()
+    }
+
+    private fun confirmDeleteGalleryItem(item: GalleryItem) {
+        AlertDialog.Builder(this).setTitle("Delete media?")
+            .setMessage(if (item.isLive) "Foto dan video pasangan Live Photo akan dihapus bersama." else "File media ini akan dihapus dari galeri perangkat.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                lifecycleScope.launch {
+                    val deleted = withContext(Dispatchers.IO) {
+                        var count = 0
+                        item.photo?.let { count += contentResolver.delete(it.uri, null, null) }
+                        item.video?.let { count += contentResolver.delete(it.uri, null, null) }
+                        (item.photo?.liveId ?: item.video?.liveId)?.let { File(filesDir, "livephotos/$it.json").delete() }
+                        count
+                    }
+                    toast(if (deleted > 0) "Media dihapus" else "Media tidak dapat dihapus")
+                    galleryRefreshCallback?.invoke()
+                }
+            }.show()
+    }
+
+    private fun exportGalleryMedia(media: GalleryMedia) {
+        lifecycleScope.launch {
+            val exported = withContext(Dispatchers.IO) {
+                val name = "XCAM_EXPORT_${media.displayName.substringAfterLast('/') }"
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, media.mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/XCAM")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val destination = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
+                try {
+                    contentResolver.openInputStream(media.uri)?.use { input ->
+                        contentResolver.openOutputStream(destination)?.use { output -> input.copyTo(output) }
+                            ?: throw IllegalStateException("Download output tidak tersedia")
+                    } ?: throw IllegalStateException("Media sumber tidak tersedia")
+                    values.clear(); values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    contentResolver.update(destination, values, null, null)
+                    destination
+                } catch (_: Exception) {
+                    contentResolver.delete(destination, null, null); null
+                }
+            }
+            toast(if (exported != null) "Diekspor ke Download/XCAM" else "Export gagal")
+        }
+    }
+
+    private fun exportGalleryLivePackage(item: GalleryItem) {
+        val photo = item.photo; val video = item.video
+        if (photo == null || video == null) { toast("Pasangan Live Photo tidak lengkap"); return }
+        lifecycleScope.launch {
+            val output = withContext(Dispatchers.IO) {
+                val id = photo.liveId ?: video.liveId ?: stamp()
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, "XCAM_LIVE_$id.zip")
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/XCAM")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val destination = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
+                try {
+                    contentResolver.openOutputStream(destination)?.use { raw ->
+                        ZipOutputStream(raw).use { zip ->
+                            listOf(photo to "photo.jpg", video to "motion.mp4").forEach { (media, entryName) ->
+                                zip.putNextEntry(ZipEntry(entryName))
+                                contentResolver.openInputStream(media.uri)?.use { it.copyTo(zip) } ?: error("Source tidak dapat dibuka")
+                                zip.closeEntry()
+                            }
+                            val manifest = JSONObject().put("sessionId", id).put("photo", photo.displayName).put("video", video.displayName)
+                            zip.putNextEntry(ZipEntry("livephoto.json")); zip.write(manifest.toString(2).toByteArray()); zip.closeEntry()
+                        }
+                    } ?: error("ZIP output tidak tersedia")
+                    values.clear(); values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    contentResolver.update(destination, values, null, null)
+                    destination
+                } catch (_: Exception) { contentResolver.delete(destination, null, null); null }
+            }
+            toast(if (output != null) "Live Photo package diekspor ke Download/XCAM" else "Export package gagal")
+        }
+    }
+
+    private fun openOriginalComparison(media: GalleryMedia) {
+        val originalName = media.displayName.removeSuffix(".jpg").removeSuffix(".jpeg") + "_ORIGINAL.jpg"
+        lifecycleScope.launch {
+            val original = withContext(Dispatchers.IO) {
+                contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Images.Media._ID),
+                    "${MediaStore.Images.Media.DISPLAY_NAME} = ?", arrayOf(originalName), null)?.use { cursor ->
+                    if (cursor.moveToFirst()) ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cursor.getLong(0)) else null
+                }
+            }
+            if (original != null) {
+                val layout = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                val left = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+                val right = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+                layout.addView(left, LinearLayout.LayoutParams(0, dp(280), 1f))
+                layout.addView(right, LinearLayout.LayoutParams(0, dp(280), 1f))
+                val dialog = AlertDialog.Builder(this@MainActivity).setTitle("Original / Enhanced")
+                    .setView(layout).setPositiveButton("Close", null).create()
+                dialog.show()
+                val pair = withContext(Dispatchers.IO) {
+                    try { contentResolver.loadThumbnail(original, Size(480, 480), null) to contentResolver.loadThumbnail(media.uri, Size(480, 480), null) }
+                    catch (_: Exception) { null to null }
+                }
+                if (dialog.isShowing) {
+                    left.setImageBitmap(pair.first); right.setImageBitmap(pair.second)
+                    dialog.setOnDismissListener { pair.first?.takeIf { !it.isRecycled }?.recycle(); pair.second?.takeIf { !it.isRecycled }?.recycle() }
+                } else {
+                    pair.first?.takeIf { !it.isRecycled }?.recycle(); pair.second?.takeIf { !it.isRecycled }?.recycle()
+                }
+            } else toast("Foto original tidak ditemukan. Aktifkan Original Photo Comparison untuk capture berikutnya.")
+        }
+    }
+
     private fun loadLastThumb() {
         lifecycleScope.launch {
             val uri = withContext(Dispatchers.IO) {
@@ -1152,8 +2045,8 @@ class MainActivity : AppCompatActivity() {
                     contentResolver.query(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                         arrayOf(MediaStore.Images.Media._ID),
-                        "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.RELATIVE_PATH} NOT LIKE ?",
-                        arrayOf("Pictures/XCAM/%", "Pictures/XCAM/Originals/%"),
+                        "((${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?) OR (${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?)) AND ${MediaStore.Images.Media.DISPLAY_NAME} NOT LIKE ?",
+                        arrayOf("XCAM/photos/%", "Pictures/XCAM/%", "%_ORIGINAL.%"),
                         "${MediaStore.Images.Media.DATE_ADDED} DESC"
                     )?.use { cursor ->
                         if (cursor.moveToFirst()) ContentUris.withAppendedId(
@@ -1189,7 +2082,7 @@ class MainActivity : AppCompatActivity() {
                 when (choices[selected]) {
                     "Putar video" -> openUri(media, "video/mp4")
                     "Bagikan video" -> shareUri(media, "video/mp4")
-                    "Lihat foto utama" -> openUri(media, "image/*")
+                    "Lihat foto utama" -> lastUri?.let { uri -> showGalleryPhotoPreview(GalleryMedia(uri, "XCAM photo", "image/jpeg", false, 0L, 0L, 0, 0)) }
                     "Bagikan foto utama" -> shareUri(media, "image/jpeg")
                     "Lihat foto original" -> lastOriginalUri?.let { openUri(it, "image/*") }
                     "Preview Live Photo" -> previewLivePhoto()
@@ -1204,9 +2097,9 @@ class MainActivity : AppCompatActivity() {
 
 
     /** Memutar klip gerak, lalu melakukan fade ke foto utama; pengguna dapat pause/resume/replay. */
-    private fun previewLivePhoto() {
-        val photoUri = lastUri?.takeIf { !lastMediaIsVideo }
-        val videoUri = lastLiveVideoUri
+    private fun previewLivePhoto(photoUriOverride: Uri? = null, videoUriOverride: Uri? = null) {
+        val photoUri = photoUriOverride ?: lastUri?.takeIf { !lastMediaIsVideo }
+        val videoUri = videoUriOverride ?: lastLiveVideoUri
         if (photoUri == null || videoUri == null) {
             toast("Pasangan Live Photo belum lengkap")
             return
@@ -1248,6 +2141,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Done", null)
             .create()
         var completed = false
+        var stillBitmap: Bitmap? = null
 
         fun showStill() {
             completed = true
@@ -1292,7 +2186,7 @@ class MainActivity : AppCompatActivity() {
             videoView.start()
             playPause.text = "Pause"
         }
-        dialog.setOnDismissListener { videoView.stopPlayback() }
+        dialog.setOnDismissListener { videoView.stopPlayback(); stillBitmap?.takeIf { !it.isRecycled }?.recycle(); stillBitmap = null }
         dialog.show()
         dialog.window?.setLayout(dp(360), LinearLayout.LayoutParams.WRAP_CONTENT)
         videoView.setVideoURI(videoUri)
@@ -1303,7 +2197,10 @@ class MainActivity : AppCompatActivity() {
                 catch (_: Exception) { null }
             }
             if (dialog.isShowing && photo != null) {
+                stillBitmap = photo
                 stillView.setImageBitmap(photo)
+            } else photo?.takeIf { !it.isRecycled }?.recycle()
+            if (dialog.isShowing && stillBitmap != null) {
                 if (completed) {
                     stillView.alpha = 1f
                     stillView.visibility = View.VISIBLE
@@ -1398,6 +2295,7 @@ class MainActivity : AppCompatActivity() {
         liveStopRunnable?.let { main.removeCallbacks(it) }
         if (recording != null) recording?.stop()
         provider?.unbindAll()
+        galleryThumbCache.evictAll()
         super.onDestroy()
     }
 }
