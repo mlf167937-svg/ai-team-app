@@ -1415,7 +1415,7 @@ class MainActivity : AppCompatActivity() {
             if (options.watermark) {
                 applyWatermark(finalBitmap, options.watermarkOpacity, options.watermarkSize)
             }
-            val path = if (livePhotoId != null) "XCAM/photos/livephoto" else "XCAM/photos"
+            val path = if (livePhotoId != null) "Pictures/XCAM/photos/livephoto" else "Pictures/XCAM/photos"
             val finalName = if (livePhotoId != null) "XCAM_LIVE_$outputId.jpg" else "XCAM_$outputId.jpg"
             val finalUri = saveBitmapToMediaStore(finalBitmap, finalName, path)
                 ?: return "Gagal menyimpan foto final"
@@ -1468,7 +1468,7 @@ class MainActivity : AppCompatActivity() {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, if (isLivePhoto) "XCAM_LIVE_${id}_ORIGINAL.jpg" else "XCAM_${id}_ORIGINAL.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "XCAM/photos/originals")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/XCAM/photos/originals")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
@@ -1557,7 +1557,7 @@ class MainActivity : AppCompatActivity() {
         }
         val live = livePhotoId != null
         val displayName = if (live) "XCAM_LIVE_$livePhotoId.mp4" else "XCAM_${stamp()}.mp4"
-        val relativePath = "XCAM/videos"
+        val relativePath = "Movies/XCAM/videos"
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -1642,7 +1642,7 @@ class MainActivity : AppCompatActivity() {
                 MediaStore.Images.Media.HEIGHT, MediaStore.Images.Media.RELATIVE_PATH
             )
             val selection = "((${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?) OR (${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?)) AND ${MediaStore.Images.Media.DISPLAY_NAME} NOT LIKE ?"
-            val args = arrayOf("XCAM/photos/%", "Pictures/XCAM/%", "%_ORIGINAL.%")
+            val args = arrayOf("Pictures/XCAM/photos/%", "XCAM/photos/%", "%_ORIGINAL.%")
             contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, selection, args,
                 "${MediaStore.Images.Media.DATE_ADDED} DESC")?.use { cursor ->
                 val id = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
@@ -1674,7 +1674,7 @@ class MainActivity : AppCompatActivity() {
                 MediaStore.Video.Media.RELATIVE_PATH
             )
             val selection = "(${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?) OR (${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?)"
-            val args = arrayOf("XCAM/videos/%", "Movies/XCAM/%")
+            val args = arrayOf("Movies/XCAM/videos/%", "XCAM/videos/%")
             contentResolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, projection, selection, args,
                 "${MediaStore.Video.Media.DATE_ADDED} DESC")?.use { cursor ->
                 val id = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
@@ -2303,7 +2303,7 @@ class MainActivity : AppCompatActivity() {
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                         arrayOf(MediaStore.Images.Media._ID),
                         "((${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?) OR (${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?)) AND ${MediaStore.Images.Media.DISPLAY_NAME} NOT LIKE ?",
-                        arrayOf("XCAM/photos/%", "Pictures/XCAM/%", "%_ORIGINAL.%"),
+                        arrayOf("Pictures/XCAM/photos/%", "XCAM/photos/%", "%_ORIGINAL.%"),
                         "${MediaStore.Images.Media.DATE_ADDED} DESC"
                     )?.use { cursor ->
                         if (cursor.moveToFirst()) ContentUris.withAppendedId(
